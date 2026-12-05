@@ -1,0 +1,115 @@
+//! Datenmodell für einen Snapshot des Remote-Hosts.
+
+use std::collections::VecDeque;
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GpuInfo {
+    pub index: u32,
+    pub uuid: String,
+    pub name: String,
+    /// GPU-Auslastung in %
+    pub util: Option<f32>,
+    /// VRAM belegt in MiB
+    pub mem_used: Option<f32>,
+    /// VRAM gesamt in MiB
+    pub mem_total: Option<f32>,
+    /// Temperatur in °C
+    pub temp: Option<f32>,
+    /// Leistungsaufnahme in W
+    pub power: Option<f32>,
+    /// Power-Limit in W
+    pub power_limit: Option<f32>,
+    /// Lüfter in %
+    pub fan: Option<f32>,
+}
+
+impl GpuInfo {
+    pub fn mem_frac(&self) -> Option<f32> {
+        match (self.mem_used, self.mem_total) {
+            (Some(u), Some(t)) if t > 0.0 => Some(u / t),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GpuProcess {
+    pub gpu_index: Option<u32>,
+    pub pid: u32,
+    pub user: String,
+    pub name: String,
+    pub mem_mib: Option<f32>,
+    pub cpu_pct: Option<f32>,
+    pub etime: String,
+}
+
+/// CPU-Zähler aus `/proc/stat` (erste Zeile).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CpuTicks {
+    pub idle: u64,
+    pub total: u64,
+}
+
+impl CpuTicks {
+    /// Auslastung in % zwischen zwei Messungen.
+    pub fn usage_since(&self, prev: &CpuTicks) -> Option<f32> {
+        let dt = self.total.checked_sub(prev.total)?;
+        let di = self.idle.checked_sub(prev.idle)?;
+        if dt == 0 {
+            return None;
+        }
+        Some(100.0 * (dt.saturating_sub(di)) as f32 / dt as f32)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HostInfo {
+    pub cpu_ticks: Option<CpuTicks>,
+    /// RAM gesamt in KiB
+    pub mem_total_kib: Option<u64>,
+    /// RAM verfügbar in KiB
+    pub mem_avail_kib: Option<u64>,
+    /// Anzahl CPU-Kerne
+    pub ncpu: Option<u32>,
+}
+
+impl HostInfo {
+    pub fn mem_frac(&self) -> Option<f32> {
+        match (self.mem_total_kib, self.mem_avail_kib) {
+            (Some(t), Some(a)) if t > 0 => Some(t.saturating_sub(a) as f32 / t as f32),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Snapshot {
+    pub gpus: Vec<GpuInfo>,
+    pub procs: Vec<GpuProcess>,
+    pub host: HostInfo,
+    /// Fehlermeldung von nvidia-smi o. ä. (stdout-Abschnitt @@ERR)
+    pub remote_error: Option<String>,
+}
+
+/// Einfacher Ringpuffer für Sparklines.
+#[derive(Debug, Clone)]
+pub struct Series {
+    cap: usize,
+    pub values: VecDeque<f32>,
+}
+
+impl Series {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            values: VecDeque::with_capacity(cap),
+        }
+    }
+
+    pub fn push(&mut self, v: f32) {
+        if self.values.len() == self.cap {
+            self.values.pop_front();
+        }
+        self.values.push_back(v);
+    }
+}

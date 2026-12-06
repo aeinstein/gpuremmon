@@ -38,6 +38,8 @@ pub struct GpuProcess {
     pub pid: u32,
     pub user: String,
     pub name: String,
+    /// Vollständiger Pfad/Befehl laut nvidia-smi
+    pub path: String,
     pub mem_mib: Option<f32>,
     pub cpu_pct: Option<f32>,
     pub etime: String,

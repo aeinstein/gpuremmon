@@ -2,6 +2,7 @@
 
 mod model;
 mod remote;
+mod theme;
 mod ui;
 
 use std::sync::mpsc;
@@ -29,6 +30,10 @@ struct Args {
     #[arg(long)]
     borderless: bool,
 
+    /// Farbschema: system, light oder dark
+    #[arg(long, default_value = "system", value_parser = ["system", "light", "dark"])]
+    theme: String,
+
     /// Pfad zum ssh-Programm
     #[arg(long, default_value = "ssh")]
     ssh: String,
@@ -44,8 +49,8 @@ fn main() -> anyhow::Result<()> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(format!("GPU – {}", args.host))
-        .with_inner_size([440.0, 340.0])
-        .with_min_inner_size([300.0, 160.0])
+        .with_inner_size([520.0, 640.0])
+        .with_min_inner_size([320.0, 200.0])
         .with_decorations(!args.borderless);
     if args.on_top {
         viewport = viewport.with_always_on_top();
@@ -67,12 +72,20 @@ fn main() -> anyhow::Result<()> {
         "gpuremmon",
         options,
         Box::new(move |cc| {
-            cc.egui_ctx.set_theme(egui::Theme::Dark);
+            let pref = match args.theme.as_str() {
+                "light" => egui::ThemePreference::Light,
+                "dark" => egui::ThemePreference::Dark,
+                _ => egui::ThemePreference::System,
+            };
+            cc.egui_ctx.set_theme(pref);
+            theme::install_fonts(&cc.egui_ctx);
+            theme::apply_visuals(&cc.egui_ctx);
             let (tx, rx) = mpsc::channel();
             let ctx = cc.egui_ctx.clone();
             let handle = remote::spawn(cfg, tx, move || ctx.request_repaint());
             Ok(Box::new(ui::App::new(
                 args.host,
+                interval,
                 rx,
                 handle,
                 args.borderless,

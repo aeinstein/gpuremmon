@@ -60,7 +60,7 @@ while :; do
   [ -n "$P" ] && printf '%s\n' "$P"
   echo @@PS
   PIDS=$(printf '%s\n' "$P" | awk -F', *' 'NF>=2 && $2 ~ /^[0-9]+$/ {{print $2}}' | paste -sd, -)
-  [ -n "$PIDS" ] && ps -o pid=,user=,pcpu=,etime=,comm= -p "$PIDS" 2>/dev/null
+  [ -n "$PIDS" ] && ps -o pid=,user:32=,pcpu=,etime=,comm= -p "$PIDS" 2>/dev/null
   echo @@CPU
   head -n1 /proc/stat
   echo @@NCPU
@@ -260,6 +260,7 @@ pub fn parse_proc_line(line: &str, gpus: &[GpuInfo]) -> Option<GpuProcess> {
         gpu_index: gpus.iter().find(|g| g.uuid == f[0]).map(|g| g.index),
         pid: f[1].parse().ok()?,
         name,
+        path,
         mem_mib: num(f[n - 1]),
         ..Default::default()
     })

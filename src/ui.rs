@@ -1,24 +1,27 @@
-//! Darstellung als kompaktes egui-Fenster.
+//! Darstellung im Stil der voicedb-GPU-Seite: GPU-Abschnitt mit vier Kacheln
+//! (Auslastung, VRAM, Leistung, Temperatur – je Wert, Balken, Verlaufslinie),
+//! Host-Kacheln und Prozesstabelle.
 
 use std::collections::BTreeMap;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Color32, Layout, ProgressBar, RichText, Sense, Stroke, Vec2, ViewportCommand,
-    WindowLevel,
+    self, Align, Color32, CornerRadius, FontFamily, FontId, Label, Layout, Margin, RichText, Sense,
+    Stroke, TextStyle, Vec2, ViewportCommand, WindowLevel,
 };
 
-use crate::model::{CpuTicks, Series, Snapshot};
+use crate::model::{CpuTicks, GpuInfo, Series, Snapshot};
 use crate::remote::{Msg, RemoteHandle};
+use crate::theme::{self, Pal, SEMIBOLD};
 
-const HISTORY: usize = 150;
-
-const GREEN: Color32 = Color32::from_rgb(80, 200, 120);
-const BLUE: Color32 = Color32::from_rgb(90, 160, 255);
-const YELLOW: Color32 = Color32::from_rgb(240, 200, 60);
-const RED: Color32 = Color32::from_rgb(235, 80, 80);
-const DIM: Color32 = Color32::from_gray(140);
+const HINT_UTIL: &str = "Anteil der Zeit, in der im letzten Messintervall ein Kernel auf der GPU lief \
+(nvidia-smi utilization.gpu) — kein Maß für die Auslastung der Rechenwerke.";
+const HINT_MEM: &str = "Belegter Grafikspeicher (VRAM) über alle Prozesse.";
+const HINT_POWER: &str = "Aktuelle Leistungsaufnahme / Leistungslimit der Karte.";
+const HINT_TEMP: &str = "GPU-Kerntemperatur.";
+const HINT_CPU: &str = "CPU-Auslastung des Hosts über alle Kerne (/proc/stat).";
+const HINT_RAM: &str = "Belegter Arbeitsspeicher des Hosts (MemTotal − MemAvailable).";
 
 enum Status {
     Connecting,
@@ -29,14 +32,18 @@ enum Status {
 struct GpuHistory {
     util: Series,
     mem: Series,
+    power: Series,
+    temp: Series,
 }
 
 pub struct App {
     host: String,
+    interval: f32,
     rx: Receiver<Msg>,
     _remote: RemoteHandle,
     borderless: bool,
     on_top: bool,
+    history_len: usize,
 
     status: Status,
     snap: Option<Snapshot>,
@@ -44,29 +51,36 @@ pub struct App {
     prev_cpu: Option<CpuTicks>,
     cpu_pct: Option<f32>,
     cpu_hist: Series,
+    ram_hist: Series,
     gpu_hist: BTreeMap<u32, GpuHistory>,
 }
 
 impl App {
     pub fn new(
         host: String,
+        interval: f32,
         rx: Receiver<Msg>,
         remote: RemoteHandle,
         borderless: bool,
         on_top: bool,
     ) -> Self {
+        // Verlauf: letzte Stunde.
+        let history_len = ((3600.0 / interval).round() as usize).clamp(60, 7200);
         Self {
             host,
+            interval,
             rx,
             _remote: remote,
             borderless,
             on_top,
+            history_len,
             status: Status::Connecting,
             snap: None,
             last_update: None,
             prev_cpu: None,
             cpu_pct: None,
-            cpu_hist: Series::new(HISTORY),
+            cpu_hist: Series::new(history_len),
+            ram_hist: Series::new(history_len),
             gpu_hist: BTreeMap::new(),
         }
     }
@@ -101,74 +115,69 @@ impl App {
             }
             self.prev_cpu = Some(t);
         }
+        if let Some(f) = snap.host.mem_frac() {
+            self.ram_hist.push(f * 100.0);
+        }
+        let n = self.history_len;
         for g in &snap.gpus {
             let h = self.gpu_hist.entry(g.index).or_insert_with(|| GpuHistory {
-                util: Series::new(HISTORY),
-                mem: Series::new(HISTORY),
+                util: Series::new(n),
+                mem: Series::new(n),
+                power: Series::new(n),
+                temp: Series::new(n),
             });
             h.util.push(g.util.unwrap_or(0.0));
             h.mem.push(g.mem_frac().unwrap_or(0.0) * 100.0);
+            h.power.push(match (g.power, g.power_limit) {
+                (Some(p), Some(l)) if l > 0.0 => p / l * 100.0,
+                (Some(p), _) => p / 6.0, // ohne Limit: Skala 0–600 W
+                _ => 0.0,
+            });
+            h.temp.push(g.temp.unwrap_or(0.0));
         }
         self.snap = Some(snap);
         self.last_update = Some(Instant::now());
     }
 
-    fn header(&mut self, ui: &mut egui::Ui) {
+    // -----------------------------------------------------------------------
+
+    fn top_line(&mut self, ui: &mut egui::Ui, p: &Pal) {
         let resp = ui
             .horizontal(|ui| {
-                let (color, text) = match &self.status {
-                    Status::Connected => (GREEN, "verbunden"),
-                    Status::Connecting => (YELLOW, "verbinde…"),
-                    Status::Disconnected(_) => (RED, "getrennt"),
+                let (dot, hover) = match &self.status {
+                    Status::Connected => (p.emerald, "verbunden"),
+                    Status::Connecting => (p.amber, "verbinde …"),
+                    Status::Disconnected(_) => (p.rose, "getrennt"),
                 };
-                ui.label(RichText::new("●").color(color))
-                    .on_hover_text(text);
-                ui.label(RichText::new(&self.host).strong());
+                ui.label(RichText::new("●").color(dot).size(11.0))
+                    .on_hover_text(hover);
+                ui.label(semibold(&self.host, 13.0, p.heading));
+                let mut info = format!(
+                    "alle {} s aktualisiert · Verlauf: letzte Stunde",
+                    fmt_num(self.interval)
+                );
                 if let Some(t) = self.last_update {
                     let age = t.elapsed().as_secs();
-                    if age >= 5 {
-                        ui.label(RichText::new(format!("vor {age}s")).color(DIM).small());
+                    if age as f32 > self.interval * 2.5 + 1.0 {
+                        info = format!("Stand vor {age} s · {info}");
                     }
                 }
+                ui.add(Label::new(RichText::new(info).size(12.0).color(p.muted)).truncate());
 
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if self.borderless && ui.small_button("✕").on_hover_text("Beenden").clicked()
-                    {
-                        ui.ctx().send_viewport_cmd(ViewportCommand::Close);
-                    }
-                    if let Some(snap) = &self.snap {
-                        if let Some(f) = snap.host.mem_frac() {
-                            let total_gib =
-                                snap.host.mem_total_kib.unwrap_or(0) as f32 / 1024.0 / 1024.0;
-                            ui.add(
-                                ProgressBar::new(f)
-                                    .desired_width(70.0)
-                                    .fill(bar_color(f, BLUE))
-                                    .text(format!("RAM {:.0}%", f * 100.0)),
-                            )
-                            .on_hover_text(format!(
-                                "{:.1} / {:.1} GiB",
-                                f * total_gib,
-                                total_gib
-                            ));
+                if self.borderless {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(egui::Button::new(RichText::new("✕").color(p.muted)).frame(false))
+                            .on_hover_text("Beenden")
+                            .clicked()
+                        {
+                            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
                         }
-                        if let Some(c) = self.cpu_pct {
-                            let resp = ui.add(
-                                ProgressBar::new(c / 100.0)
-                                    .desired_width(70.0)
-                                    .fill(bar_color(c / 100.0, GREEN))
-                                    .text(format!("CPU {c:.0}%")),
-                            );
-                            if let Some(n) = snap.host.ncpu {
-                                resp.on_hover_text(format!("{n} Kerne"));
-                            }
-                        }
-                    }
-                });
+                    });
+                }
             })
             .response;
 
-        // Rahmenloses Fenster: Kopfzeile zum Verschieben.
         if self.borderless {
             let drag = ui.interact(resp.rect, ui.scope_id().with("drag"), Sense::drag());
             if drag.drag_started() {
@@ -177,189 +186,474 @@ impl App {
         }
     }
 
-    fn gpus(&self, ui: &mut egui::Ui) {
-        let Some(snap) = &self.snap else { return };
-        for g in &snap.gpus {
-            egui::Frame::group(ui.style())
-                .inner_margin(6.0)
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("[{}]", g.index)).color(DIM));
-                        ui.label(RichText::new(short_name(&g.name)).strong())
-                            .on_hover_text(format!("{}\n{}", g.name, g.uuid));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if let Some(f) = g.fan {
-                                ui.label(RichText::new(format!("🌀{f:.0}%")).color(DIM));
-                            }
-                            match (g.power, g.power_limit) {
-                                (Some(p), Some(l)) => {
-                                    ui.label(format!("{p:.0}/{l:.0} W"));
-                                }
-                                (Some(p), None) => {
-                                    ui.label(format!("{p:.0} W"));
-                                }
-                                _ => {}
-                            }
-                            if let Some(t) = g.temp {
-                                let c = if t >= 85.0 {
-                                    RED
-                                } else if t >= 70.0 {
-                                    YELLOW
-                                } else {
-                                    GREEN
-                                };
-                                ui.label(RichText::new(format!("{t:.0}°C")).color(c));
-                            }
-                        });
-                    });
-
-                    let util = g.util.unwrap_or(0.0) / 100.0;
-                    ui.add(
-                        ProgressBar::new(util)
-                            .fill(bar_color(util, GREEN))
-                            .text(format!(
-                                "GPU {}",
-                                g.util.map_or("n/a".into(), |u| format!("{u:.0}%"))
-                            )),
+    fn gpu_section(&self, ui: &mut egui::Ui, p: &Pal, g: &GpuInfo) {
+        let h = self.gpu_hist.get(&g.index);
+        section(ui, p, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.add(
+                    Label::new(semibold(
+                        &format!("GPU {} · {}", g.index, g.name),
+                        14.0,
+                        p.text,
+                    ))
+                    .truncate(),
+                )
+                .on_hover_text(&g.uuid);
+                if let Some(f) = g.fan {
+                    ui.label(
+                        RichText::new(format!("Lüfter {f:.0} %"))
+                            .size(14.0)
+                            .color(p.muted),
                     );
-                    let mf = g.mem_frac().unwrap_or(0.0);
-                    ui.add(ProgressBar::new(mf).fill(bar_color(mf, BLUE)).text(format!(
-                        "MEM {} / {} GiB",
-                        gib(g.mem_used),
-                        gib(g.mem_total)
-                    )));
+                }
+            });
 
-                    if let Some(h) = self.gpu_hist.get(&g.index) {
-                        sparkline(ui, &[(&h.util, GREEN), (&h.mem, BLUE)], 34.0);
-                    }
-                });
-        }
+            let tiles = [
+                Tile {
+                    label: "Auslastung",
+                    hint: HINT_UTIL,
+                    value: g.util.map_or("–".into(), |u| format!("{u:.0} %")),
+                    frac: g.util.map(|u| u / 100.0),
+                    series: h.map(|h| (&h.util, p.sky)),
+                },
+                Tile {
+                    label: "VRAM",
+                    hint: HINT_MEM,
+                    value: format!("{} / {}", gib(g.mem_used), gib(g.mem_total)),
+                    frac: g.mem_frac(),
+                    series: h.map(|h| (&h.mem, p.violet)),
+                },
+                Tile {
+                    label: "Leistung",
+                    hint: HINT_POWER,
+                    value: match g.power {
+                        None => "–".into(),
+                        Some(pw) => format!(
+                            "{pw:.0} / {} W",
+                            g.power_limit.map_or("?".into(), |l| format!("{l:.0}"))
+                        ),
+                    },
+                    frac: match (g.power, g.power_limit) {
+                        (Some(pw), Some(l)) if l > 0.0 => Some(pw / l),
+                        _ => None,
+                    },
+                    series: h.map(|h| (&h.power, p.amber)),
+                },
+                Tile {
+                    label: "Temperatur",
+                    hint: HINT_TEMP,
+                    value: g.temp.map_or("–".into(), |t| format!("{t:.0} °C")),
+                    frac: g.temp.map(|t| t / 100.0),
+                    series: h.map(|h| (&h.temp, p.rose)),
+                },
+            ];
+            tile_grid(ui, p, &tiles, self.history_len);
+        });
     }
 
-    fn processes(&self, ui: &mut egui::Ui) {
-        let Some(snap) = &self.snap else { return };
-        if snap.procs.is_empty() {
-            ui.label(RichText::new("Keine GPU-Prozesse").color(DIM).small());
-            return;
-        }
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                egui::Grid::new("procs")
-                    .striped(true)
-                    .spacing([10.0, 2.0])
-                    .show(ui, |ui| {
-                        for h in ["GPU", "PID", "USER", "VRAM", "CPU", "TIME", "COMMAND"] {
-                            ui.label(RichText::new(h).color(DIM).small());
-                        }
-                        ui.end_row();
-                        for p in &snap.procs {
-                            ui.label(p.gpu_index.map_or("?".into(), |i| i.to_string()));
-                            ui.label(p.pid.to_string());
-                            ui.label(if p.user.is_empty() { "-" } else { &p.user });
-                            ui.label(p.mem_mib.map_or("n/a".into(), |m| format!("{m:.0} MiB")));
-                            ui.label(p.cpu_pct.map_or("-".into(), |c| format!("{c:.0}%")));
-                            ui.label(if p.etime.is_empty() { "-" } else { &p.etime });
-                            ui.label(&p.name);
-                            ui.end_row();
-                        }
-                    });
+    fn host_section(&self, ui: &mut egui::Ui, p: &Pal, snap: &Snapshot) {
+        let host = &snap.host;
+        section(ui, p, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(semibold(&format!("Host · {}", self.host), 14.0, p.text));
+                if let Some(n) = host.ncpu {
+                    ui.label(
+                        RichText::new(format!("{n} Kerne"))
+                            .size(14.0)
+                            .color(p.muted),
+                    );
+                }
             });
+            let total = host.mem_total_kib.map(|k| k as f32 / 1024.0);
+            let used = match (host.mem_total_kib, host.mem_avail_kib) {
+                (Some(t), Some(a)) => Some(t.saturating_sub(a) as f32 / 1024.0),
+                _ => None,
+            };
+            let tiles = [
+                Tile {
+                    label: "CPU",
+                    hint: HINT_CPU,
+                    value: self.cpu_pct.map_or("–".into(), |c| format!("{c:.0} %")),
+                    frac: self.cpu_pct.map(|c| c / 100.0),
+                    series: Some((&self.cpu_hist, p.emerald)),
+                },
+                Tile {
+                    label: "RAM",
+                    hint: HINT_RAM,
+                    value: format!("{} / {}", gib(used), gib(total)),
+                    frac: host.mem_frac(),
+                    series: Some((&self.ram_hist, p.violet)),
+                },
+            ];
+            tile_grid(ui, p, &tiles, self.history_len);
+        });
+    }
+
+    fn process_table(&self, ui: &mut egui::Ui, p: &Pal, snap: &Snapshot) {
+        card(ui, p, Margin::same(12), |ui| {
+            ui.label(semibold("Prozesse auf der GPU", 13.0, p.text));
+            ui.add_space(2.0);
+
+            // Spalten (Kürzel, Überschrift, Breite – 0 = Rest, rechtsbündig)
+            let mut cols: Vec<(Col, &str, f32, bool)> = vec![
+                (Col::Pid, "PID", 60.0, false),
+                (Col::Gpu, "GPU", 32.0, false),
+                (Col::User, "NUTZER", 80.0, false),
+                (Col::Cmd, "BEFEHL", 0.0, false),
+                (Col::Cpu, "CPU", 44.0, true),
+                (Col::Vram, "VRAM", 68.0, true),
+                (Col::Time, "LAUFZEIT", 76.0, true),
+            ];
+            let spacing = 8.0;
+            let avail = ui.available_width();
+            let rest_of = |cols: &[(Col, &str, f32, bool)]| {
+                avail - cols.iter().map(|c| c.2).sum::<f32>() - spacing * (cols.len() - 1) as f32
+            };
+            // Bei nur einer GPU ist die GPU-Spalte überflüssig; bei wenig Platz
+            // fallen CPU, Laufzeit und Nutzer weg.
+            if snap.gpus.len() <= 1 {
+                cols.retain(|c| c.0 != Col::Gpu);
+            }
+            for drop in [Col::Cpu, Col::Time, Col::User] {
+                if rest_of(&cols) < 120.0 {
+                    cols.retain(|c| c.0 != drop);
+                }
+            }
+            let rest = rest_of(&cols).max(40.0);
+            let widths: Vec<f32> = cols
+                .iter()
+                .map(|c| if c.2 == 0.0 { rest } else { c.2 })
+                .collect();
+            let right: Vec<bool> = cols.iter().map(|c| c.3).collect();
+
+            ui.spacing_mut().item_spacing = egui::vec2(spacing, 0.0);
+            table_row(ui, &widths, &right, spacing, |i| {
+                RichText::new(cols[i].1).size(11.5).color(p.muted)
+            });
+
+            if snap.procs.is_empty() {
+                hline(ui, p);
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("kein Prozess auf der GPU")
+                        .size(13.0)
+                        .color(p.faint),
+                );
+                return;
+            }
+            for proc in &snap.procs {
+                hline(ui, p);
+                let or_dash = |s: &str| {
+                    if s.is_empty() {
+                        "–".to_string()
+                    } else {
+                        s.to_string()
+                    }
+                };
+                let cells: Vec<RichText> = cols
+                    .iter()
+                    .map(|c| match c.0 {
+                        Col::Pid => mono(&proc.pid.to_string(), p.text),
+                        Col::Gpu => mono(
+                            &proc.gpu_index.map_or("–".into(), |i| i.to_string()),
+                            p.text,
+                        ),
+                        Col::User => mono(&or_dash(&proc.user), p.text),
+                        Col::Cmd => mono(&proc.path, p.cmd),
+                        Col::Cpu => mono(
+                            &proc.cpu_pct.map_or("–".into(), |c| format!("{c:.0} %")),
+                            p.text,
+                        ),
+                        Col::Vram => mono(&gib(proc.mem_mib), p.text),
+                        Col::Time => mono(&or_dash(&proc.etime), p.text),
+                    })
+                    .collect();
+                let resp = table_row(ui, &widths, &right, spacing, |i| cells[i].clone());
+                resp.on_hover_text(format!(
+                    "{}
+PID {} · Nutzer {} · CPU {} · Laufzeit {}",
+                    proc.path,
+                    proc.pid,
+                    or_dash(&proc.user),
+                    proc.cpu_pct.map_or("–".into(), |c| format!("{c:.0} %")),
+                    or_dash(&proc.etime)
+                ));
+            }
+        });
     }
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain();
-        // Für die "vor Xs"-Anzeige regelmäßig neu zeichnen.
         ui.ctx().request_repaint_after(Duration::from_secs(1));
+        let p = theme::pal(ui.ctx().theme());
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::central_panel(ui.style()).inner_margin(8.0))
+            .frame(egui::Frame::new().fill(p.bg).inner_margin(Margin::same(12)))
             .show(ui, |ui| {
-                self.header(ui);
-                ui.add_space(4.0);
+                // Kontextmenü (Rechtsklick auf freie Fläche); vor dem Inhalt registriert,
+                // damit die Widgets darüber Vorrang haben.
+                let bg = ui.interact(ui.max_rect(), ui.scope_id().with("bg"), Sense::click());
+                bg.context_menu(|ui| {
+                    if ui
+                        .checkbox(&mut self.on_top, "Immer im Vordergrund")
+                        .changed()
+                    {
+                        let level = if self.on_top {
+                            WindowLevel::AlwaysOnTop
+                        } else {
+                            WindowLevel::Normal
+                        };
+                        ui.ctx()
+                            .send_viewport_cmd(ViewportCommand::WindowLevel(level));
+                    }
+                    if ui.button("Beenden").clicked() {
+                        ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                    }
+                });
+
+                ui.spacing_mut().item_spacing.y = 12.0;
+                self.top_line(ui, &p);
 
                 if let Status::Disconnected(e) = &self.status {
-                    ui.label(RichText::new(e).color(RED).small());
+                    error_box(ui, &p, e);
                 }
-                if let Some(err) = self.snap.as_ref().and_then(|s| s.remote_error.as_ref()) {
-                    ui.label(RichText::new(err).color(RED).small());
+                if let Some(err) = self.snap.as_ref().and_then(|s| s.remote_error.clone()) {
+                    error_box(ui, &p, &format!("Keine GPU-Daten (nvidia-smi): {err}"));
                 }
                 if self.snap.is_none() && matches!(self.status, Status::Connecting) {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(format!("Verbinde mit {} …", self.host));
-                    });
+                    ui.label(RichText::new("lade …").color(p.muted));
                 }
 
-                self.gpus(ui);
-                ui.add_space(4.0);
-                self.processes(ui);
-            });
-
-        // Kontextmenü (Rechtsklick irgendwo): always on top, beenden.
-        let bg = ui.interact(ui.max_rect(), ui.scope_id().with("bg"), Sense::click());
-        bg.context_menu(|ui| {
-            if ui
-                .checkbox(&mut self.on_top, "Immer im Vordergrund")
-                .changed()
-            {
-                let level = if self.on_top {
-                    WindowLevel::AlwaysOnTop
-                } else {
-                    WindowLevel::Normal
+                let Some(snap) = self.snap.clone() else {
+                    return;
                 };
-                ui.ctx()
-                    .send_viewport_cmd(ViewportCommand::WindowLevel(level));
-            }
-            if ui.button("Beenden").clicked() {
-                ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 12.0;
+                        for g in &snap.gpus {
+                            self.gpu_section(ui, &p, g);
+                        }
+                        self.process_table(ui, &p, &snap);
+                        self.host_section(ui, &p, &snap);
+                    });
+            });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bausteine
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Col {
+    Pid,
+    Gpu,
+    User,
+    Cmd,
+    Cpu,
+    Vram,
+    Time,
+}
+
+struct Tile<'a> {
+    label: &'static str,
+    hint: &'static str,
+    value: String,
+    frac: Option<f32>,
+    series: Option<(&'a Series, Color32)>,
+}
+
+/// Abschnitt (rounded border zinc-200, bg zinc-50, p-3).
+fn section(ui: &mut egui::Ui, p: &Pal, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(p.section)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 8.0;
+            add(ui);
+        });
+}
+
+/// Karte (rounded border zinc-200, bg white).
+fn card(ui: &mut egui::Ui, p: &Pal, margin: Margin, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(p.card)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(margin)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
+            add(ui);
+        });
+}
+
+/// Kacheln responsiv: 4 / 2 / 1 Spalten je nach Breite.
+fn tile_grid(ui: &mut egui::Ui, p: &Pal, tiles: &[Tile<'_>], history_len: usize) {
+    let w = ui.available_width();
+    let cols = if w >= 720.0 {
+        4
+    } else if w >= 300.0 {
+        2
+    } else {
+        1
+    }
+    .min(tiles.len());
+    for chunk in tiles.chunks(cols) {
+        ui.columns(cols, |columns| {
+            for (col, t) in columns.iter_mut().zip(chunk) {
+                tile(col, p, t, history_len);
             }
         });
     }
 }
 
-fn bar_color(frac: f32, base: Color32) -> Color32 {
-    if frac >= 0.9 {
-        RED
-    } else if frac >= 0.75 {
-        YELLOW
-    } else {
-        base
+fn tile(ui: &mut egui::Ui, p: &Pal, t: &Tile<'_>, history_len: usize) {
+    card(ui, p, Margin::symmetric(12, 8), |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(t.label.to_uppercase())
+                    .size(11.5)
+                    .color(p.muted)
+                    .extra_letter_spacing(0.6),
+            )
+            .on_hover_text(t.hint);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(&t.value)
+                        .font(FontId::new(15.0, FontFamily::Monospace))
+                        .color(p.heading)
+                        .strong(),
+                );
+            });
+        });
+        if let Some(f) = t.frac {
+            bar(ui, p, f);
+        }
+        if let Some((s, color)) = t.series {
+            sparkline(ui, p, s, color, history_len);
+        }
+    });
+}
+
+/// Balken h-2: zinc-100, Füllung sky-600 bzw. amber-500 über 90 %.
+fn bar(ui: &mut egui::Ui, p: &Pal, frac: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(2), p.track);
+    let f = frac.clamp(0.0, 1.0);
+    if f > 0.0 {
+        let mut fill = rect;
+        fill.set_width(rect.width() * f);
+        let color = if frac > 0.9 { p.amber_bar } else { p.sky };
+        painter.rect_filled(fill, CornerRadius::same(2), color);
     }
 }
 
-fn gib(mib: Option<f32>) -> String {
-    mib.map_or("n/a".into(), |m| format!("{:.1}", m / 1024.0))
-}
-
-fn short_name(name: &str) -> &str {
-    name.strip_prefix("NVIDIA ").unwrap_or(name)
-}
-
-/// Mini-Liniendiagramm (0–100 %) für mehrere Reihen.
-fn sparkline(ui: &mut egui::Ui, series: &[(&Series, Color32)], height: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+/// Verlaufslinie (36 px hoch, Grundlinie zinc-200), Werte 0–100.
+fn sparkline(ui: &mut egui::Ui, p: &Pal, s: &Series, color: Color32, history_len: usize) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 2.0, Color32::from_black_alpha(60));
-    for (s, color) in series {
-        let n = s.values.len();
-        if n < 2 {
-            continue;
-        }
-        let step = rect.width() / (HISTORY - 1) as f32;
-        let x0 = rect.right() - step * (n - 1) as f32;
-        let pts: Vec<egui::Pos2> = s
-            .values
-            .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                let y = rect.bottom() - (v.clamp(0.0, 100.0) / 100.0) * (rect.height() - 2.0) - 1.0;
-                egui::pos2(x0 + step * i as f32, y)
-            })
-            .collect();
-        painter.add(egui::Shape::line(pts, Stroke::new(1.5, *color)));
+    painter.hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0, p.border),
+    );
+    let n = s.values.len();
+    if n < 2 {
+        return;
+    }
+    let step = rect.width() / (history_len.max(2) - 1) as f32;
+    let x0 = rect.right() - step * (n - 1) as f32;
+    let pts: Vec<egui::Pos2> = s
+        .values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let y = rect.bottom() - 1.0 - v.clamp(0.0, 100.0) / 100.0 * (rect.height() - 2.0);
+            egui::pos2(x0 + step * i as f32, y)
+        })
+        .collect();
+    painter.add(egui::Shape::line(pts, Stroke::new(1.5, color)));
+}
+
+fn table_row(
+    ui: &mut egui::Ui,
+    widths: &[f32],
+    right: &[bool],
+    spacing: f32,
+    cell: impl Fn(usize) -> RichText,
+) -> egui::Response {
+    // Zeile exakt in der verfügbaren Breite anlegen und die Zellen fest positionieren,
+    // damit nichts über den Kartenrand hinausläuft.
+    let (row, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
+    let mut x = row.left();
+    for (i, w) in widths.iter().enumerate() {
+        let cell_rect =
+            egui::Rect::from_min_size(egui::pos2(x, row.top()), Vec2::new(*w, row.height()));
+        let layout = if right[i] {
+            Layout::right_to_left(Align::Center)
+        } else {
+            Layout::left_to_right(Align::Center)
+        };
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(cell_rect).layout(layout),
+            |ui| {
+                ui.add(Label::new(cell(i)).truncate());
+            },
+        );
+        x += w + spacing;
+    }
+    resp
+}
+
+fn hline(ui: &mut egui::Ui, p: &Pal) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().hline(
+        rect.x_range(),
+        rect.center().y,
+        Stroke::new(1.0, p.row_line),
+    );
+}
+
+fn error_box(ui: &mut egui::Ui, p: &Pal, text: &str) {
+    egui::Frame::new()
+        .stroke(Stroke::new(1.0, p.rose))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(12, 6))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(text).size(13.0).color(p.rose));
+        });
+}
+
+fn semibold(text: &str, size: f32, color: Color32) -> RichText {
+    RichText::new(text)
+        .font(FontId::new(size, FontFamily::Name(SEMIBOLD.into())))
+        .color(color)
+}
+
+fn mono(text: &str, color: Color32) -> RichText {
+    RichText::new(text)
+        .text_style(TextStyle::Monospace)
+        .size(12.5)
+        .color(color)
+}
+
+fn gib(mib: Option<f32>) -> String {
+    mib.map_or("–".into(), |m| format!("{:.1} GiB", m / 1024.0))
+}
+
+fn fmt_num(v: f32) -> String {
+    if v.fract() == 0.0 {
+        format!("{v:.0}")
+    } else {
+        format!("{v}")
     }
 }

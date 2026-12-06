@@ -2,6 +2,8 @@
 
 use std::collections::VecDeque;
 
+use crate::procinfo::ModelRef;
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GpuInfo {
     pub index: u32,
@@ -43,6 +45,17 @@ pub struct GpuProcess {
     pub mem_mib: Option<f32>,
     pub cpu_pct: Option<f32>,
     pub etime: String,
+    /// Rechenzeit dieses Prozesses in % (nvidia-smi pmon, sm)
+    pub sm_pct: Option<f32>,
+    /// Speicherbandbreite in % (nvidia-smi pmon, mem)
+    pub mem_bw_pct: Option<f32>,
+    /// Befehlszeile, Geheimnisse maskiert
+    pub args: Vec<String>,
+    /// Programmart, z. B. „LM Studio“
+    pub kind: Option<&'static str>,
+    pub model: Option<ModelRef>,
+    /// Gemappte Modelldateien
+    pub model_files: Vec<String>,
 }
 
 /// CPU-Zähler aus `/proc/stat` (erste Zeile).

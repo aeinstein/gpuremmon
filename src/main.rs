@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod model;
+mod procinfo;
 mod remote;
 mod theme;
 mod ui;
@@ -49,7 +50,7 @@ fn main() -> anyhow::Result<()> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(format!("GPU – {}", args.host))
-        .with_inner_size([520.0, 640.0])
+        .with_inner_size([520.0, 700.0])
         .with_min_inner_size([320.0, 200.0])
         .with_decorations(!args.borderless);
     if args.on_top {

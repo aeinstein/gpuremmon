@@ -11,7 +11,7 @@ use eframe::egui::{
     Stroke, TextStyle, Vec2, ViewportCommand, WindowLevel,
 };
 
-use crate::model::{CpuTicks, GpuInfo, Series, Snapshot};
+use crate::model::{CpuTicks, GpuInfo, GpuProcess, Series, Snapshot};
 use crate::remote::{Msg, RemoteHandle};
 use crate::theme::{self, Pal, SEMIBOLD};
 
@@ -22,6 +22,9 @@ const HINT_POWER: &str = "Aktuelle Leistungsaufnahme / Leistungslimit der Karte.
 const HINT_TEMP: &str = "GPU-Kerntemperatur.";
 const HINT_CPU: &str = "CPU-Auslastung des Hosts über alle Kerne (/proc/stat).";
 const HINT_RAM: &str = "Belegter Arbeitsspeicher des Hosts (MemTotal − MemAvailable).";
+
+/// Zeilenhöhe in der Prozesstabelle (zwei Zeilen je Prozess)
+const LINE_H: f32 = 17.0;
 
 enum Status {
     Connecting,
@@ -53,6 +56,8 @@ pub struct App {
     cpu_hist: Series,
     ram_hist: Series,
     gpu_hist: BTreeMap<u32, GpuHistory>,
+    /// GPU-Auslastung je (GPU, PID)
+    proc_hist: BTreeMap<(Option<u32>, u32), Series>,
 }
 
 impl App {
@@ -82,6 +87,7 @@ impl App {
             cpu_hist: Series::new(history_len),
             ram_hist: Series::new(history_len),
             gpu_hist: BTreeMap::new(),
+            proc_hist: BTreeMap::new(),
         }
     }
 
@@ -134,6 +140,19 @@ impl App {
                 _ => 0.0,
             });
             h.temp.push(g.temp.unwrap_or(0.0));
+        }
+        // Verlauf beendeter Prozesse verwerfen (nicht bei einem nvidia-smi-Aussetzer).
+        if snap.remote_error.is_none() {
+            self.proc_hist
+                .retain(|key, _| snap.procs.iter().any(|p| (p.gpu_index, p.pid) == *key));
+        }
+        for p in &snap.procs {
+            if let Some(sm) = p.sm_pct {
+                self.proc_hist
+                    .entry((p.gpu_index, p.pid))
+                    .or_insert_with(|| Series::new(n))
+                    .push(sm);
+            }
         }
         self.snap = Some(snap);
         self.last_update = Some(Instant::now());
@@ -220,7 +239,7 @@ impl App {
                 Tile {
                     label: "VRAM",
                     hint: HINT_MEM,
-                    value: format!("{} / {}", gib(g.mem_used), gib(g.mem_total)),
+                    value: gib_of(g.mem_used, g.mem_total),
                     frac: g.mem_frac(),
                     series: h.map(|h| (&h.mem, p.violet)),
                 },
@@ -281,7 +300,7 @@ impl App {
                 Tile {
                     label: "RAM",
                     hint: HINT_RAM,
-                    value: format!("{} / {}", gib(used), gib(total)),
+                    value: gib_of(used, total),
                     frac: host.mem_frac(),
                     series: Some((&self.ram_hist, p.violet)),
                 },
@@ -300,7 +319,8 @@ impl App {
                 (Col::Pid, "PID", 60.0, false),
                 (Col::Gpu, "GPU", 32.0, false),
                 (Col::User, "NUTZER", 80.0, false),
-                (Col::Cmd, "BEFEHL", 0.0, false),
+                (Col::Cmd, "MODELL / BEFEHL", 0.0, false),
+                (Col::Util, "AUSLASTUNG", 96.0, false),
                 (Col::Cpu, "CPU", 44.0, true),
                 (Col::Vram, "VRAM", 68.0, true),
                 (Col::Time, "LAUFZEIT", 76.0, true),
@@ -311,11 +331,11 @@ impl App {
                 avail - cols.iter().map(|c| c.2).sum::<f32>() - spacing * (cols.len() - 1) as f32
             };
             // Bei nur einer GPU ist die GPU-Spalte überflüssig; bei wenig Platz
-            // fallen CPU, Laufzeit und Nutzer weg.
+            // fallen nacheinander CPU, Nutzer, Laufzeit und PID weg.
             if snap.gpus.len() <= 1 {
                 cols.retain(|c| c.0 != Col::Gpu);
             }
-            for drop in [Col::Cpu, Col::Time, Col::User] {
+            for drop in [Col::Cpu, Col::User, Col::Time, Col::Pid] {
                 if rest_of(&cols) < 120.0 {
                     cols.retain(|c| c.0 != drop);
                 }
@@ -328,8 +348,9 @@ impl App {
             let right: Vec<bool> = cols.iter().map(|c| c.3).collect();
 
             ui.spacing_mut().item_spacing = egui::vec2(spacing, 0.0);
-            table_row(ui, &widths, &right, spacing, |i| {
-                RichText::new(cols[i].1).size(11.5).color(p.muted)
+            table_row(ui, &widths, spacing, 22.0, |ui, i, rect| {
+                let text = RichText::new(cols[i].1).size(11.5).color(p.muted);
+                text_cell(ui, rect, right[i], text);
             });
 
             if snap.procs.is_empty() {
@@ -344,41 +365,33 @@ impl App {
             }
             for proc in &snap.procs {
                 hline(ui, p);
-                let or_dash = |s: &str| {
-                    if s.is_empty() {
-                        "–".to_string()
-                    } else {
-                        s.to_string()
-                    }
-                };
-                let cells: Vec<RichText> = cols
-                    .iter()
-                    .map(|c| match c.0 {
+                let hist = self.proc_hist.get(&(proc.gpu_index, proc.pid));
+                table_row(ui, &widths, spacing, 2.0 * LINE_H + 6.0, |ui, i, rect| {
+                    let rect = rect.shrink2(Vec2::new(0.0, 3.0));
+                    let (line1, line2) = rect.split_top_bottom_at_fraction(0.5);
+                    let text = match cols[i].0 {
+                        Col::Cmd => {
+                            let (a, b) = describe(proc, p);
+                            text_cell(ui, line2, false, b);
+                            a
+                        }
+                        Col::Util => {
+                            util_cell(ui, p, line1, line2, proc.sm_pct, hist, self.history_len);
+                            return;
+                        }
                         Col::Pid => mono(&proc.pid.to_string(), p.text),
                         Col::Gpu => mono(
                             &proc.gpu_index.map_or("–".into(), |i| i.to_string()),
                             p.text,
                         ),
-                        Col::User => mono(&or_dash(&proc.user), p.text),
-                        Col::Cmd => mono(&proc.path, p.cmd),
-                        Col::Cpu => mono(
-                            &proc.cpu_pct.map_or("–".into(), |c| format!("{c:.0} %")),
-                            p.text,
-                        ),
+                        Col::User => mono(or_dash(&proc.user), p.text),
+                        Col::Cpu => mono(&percent(proc.cpu_pct), p.text),
                         Col::Vram => mono(&gib(proc.mem_mib), p.text),
-                        Col::Time => mono(&or_dash(&proc.etime), p.text),
-                    })
-                    .collect();
-                let resp = table_row(ui, &widths, &right, spacing, |i| cells[i].clone());
-                resp.on_hover_text(format!(
-                    "{}
-PID {} · Nutzer {} · CPU {} · Laufzeit {}",
-                    proc.path,
-                    proc.pid,
-                    or_dash(&proc.user),
-                    proc.cpu_pct.map_or("–".into(), |c| format!("{c:.0} %")),
-                    or_dash(&proc.etime)
-                ));
+                        Col::Time => mono(or_dash(&proc.etime), p.text),
+                    };
+                    text_cell(ui, line1, right[i], text);
+                })
+                .on_hover_text(proc_tooltip(proc));
             }
         });
     }
@@ -453,6 +466,7 @@ enum Col {
     Gpu,
     User,
     Cmd,
+    Util,
     Cpu,
     Vram,
     Time,
@@ -545,6 +559,10 @@ fn tile(ui: &mut egui::Ui, p: &Pal, t: &Tile<'_>, history_len: usize) {
 /// Balken h-2: zinc-100, Füllung sky-600 bzw. amber-500 über 90 %.
 fn bar(ui: &mut egui::Ui, p: &Pal, frac: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.0), Sense::hover());
+    paint_bar(ui, p, rect, frac);
+}
+
+fn paint_bar(ui: &egui::Ui, p: &Pal, rect: egui::Rect, frac: f32) {
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(2), p.track);
     let f = frac.clamp(0.0, 1.0);
@@ -559,6 +577,17 @@ fn bar(ui: &mut egui::Ui, p: &Pal, frac: f32) {
 /// Verlaufslinie (36 px hoch, Grundlinie zinc-200), Werte 0–100.
 fn sparkline(ui: &mut egui::Ui, p: &Pal, s: &Series, color: Color32, history_len: usize) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::hover());
+    paint_sparkline(ui, p, rect, s, color, history_len);
+}
+
+fn paint_sparkline(
+    ui: &egui::Ui,
+    p: &Pal,
+    rect: egui::Rect,
+    s: &Series,
+    color: Color32,
+    history_len: usize,
+) {
     let painter = ui.painter_at(rect);
     painter.hline(
         rect.x_range(),
@@ -583,34 +612,125 @@ fn sparkline(ui: &mut egui::Ui, p: &Pal, s: &Series, color: Color32, history_len
     painter.add(egui::Shape::line(pts, Stroke::new(1.5, color)));
 }
 
+/// Zeile exakt in der verfügbaren Breite anlegen; die Zellen werden fest positioniert,
+/// damit nichts über den Kartenrand hinausläuft.
 fn table_row(
     ui: &mut egui::Ui,
     widths: &[f32],
-    right: &[bool],
     spacing: f32,
-    cell: impl Fn(usize) -> RichText,
+    height: f32,
+    cell: impl Fn(&mut egui::Ui, usize, egui::Rect),
 ) -> egui::Response {
-    // Zeile exakt in der verfügbaren Breite anlegen und die Zellen fest positionieren,
-    // damit nichts über den Kartenrand hinausläuft.
-    let (row, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::hover());
+    let (row, resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
     let mut x = row.left();
     for (i, w) in widths.iter().enumerate() {
-        let cell_rect =
-            egui::Rect::from_min_size(egui::pos2(x, row.top()), Vec2::new(*w, row.height()));
-        let layout = if right[i] {
-            Layout::right_to_left(Align::Center)
-        } else {
-            Layout::left_to_right(Align::Center)
-        };
-        ui.scope_builder(
-            egui::UiBuilder::new().max_rect(cell_rect).layout(layout),
-            |ui| {
-                ui.add(Label::new(cell(i)).truncate());
-            },
-        );
+        let rect = egui::Rect::from_min_size(egui::pos2(x, row.top()), Vec2::new(*w, height));
+        cell(ui, i, rect);
         x += w + spacing;
     }
     resp
+}
+
+/// Einzeiliger, gekürzter Text ohne eigene Interaktion (der Tooltip hängt an der Zeile).
+fn text_cell(ui: &mut egui::Ui, rect: egui::Rect, right: bool, text: RichText) {
+    let layout = if right {
+        Layout::right_to_left(Align::Center)
+    } else {
+        Layout::left_to_right(Align::Center)
+    };
+    ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout))
+        .add(
+            Label::new(text)
+                .truncate()
+                .selectable(false)
+                .show_tooltip_when_elided(false),
+        );
+}
+
+/// GPU-Auslastung eines Prozesses: Wert + Balken, darunter der Verlauf.
+fn util_cell(
+    ui: &mut egui::Ui,
+    p: &Pal,
+    line1: egui::Rect,
+    line2: egui::Rect,
+    sm_pct: Option<f32>,
+    hist: Option<&Series>,
+    history_len: usize,
+) {
+    let (value, bar) = line1.split_left_right_at_x(line1.left() + 40.0);
+    let Some(sm) = sm_pct else {
+        text_cell(ui, value, true, mono("–", p.faint));
+        return;
+    };
+    text_cell(ui, value, true, mono(&percent(sm_pct), p.text));
+    let bar = egui::Rect::from_center_size(
+        bar.center() + Vec2::new(3.0, 0.0),
+        Vec2::new(bar.width() - 6.0, 8.0),
+    );
+    paint_bar(ui, p, bar, sm / 100.0);
+    if let Some(h) = hist {
+        paint_sparkline(ui, p, line2, h, p.sky, history_len);
+    }
+}
+
+/// Zwei Zeilen: Programmart/Modell + Herkunft, sonst Programm + Argumente.
+fn describe(proc: &GpuProcess, p: &Pal) -> (RichText, RichText) {
+    let program = proc.args.first().unwrap_or(&proc.path);
+    let title: Vec<&str> = proc
+        .model
+        .as_ref()
+        .map(|m| m.name.as_str())
+        .into_iter()
+        .chain(proc.kind)
+        .collect();
+    if title.is_empty() {
+        let rest = proc.args.get(1..).unwrap_or_default().join(" ");
+        return (mono(program, p.cmd), mono(&rest, p.muted).size(11.5));
+    }
+    let source = proc.model.as_ref().map_or(program, |m| &m.source);
+    (
+        semibold(&title.join(" · "), 13.0, p.text),
+        mono(source, p.muted).size(11.5),
+    )
+}
+
+fn proc_tooltip(proc: &GpuProcess) -> String {
+    let mut cmd = proc.args.join(" ");
+    if cmd.is_empty() {
+        cmd.clone_from(&proc.path);
+    }
+    if cmd.chars().count() > 600 {
+        cmd = cmd.chars().take(600).chain(['…']).collect();
+    }
+    let mut out = format!(
+        "Rechenzeit {} · Speicherbandbreite {}\nPID {} · Nutzer {} · CPU {} · Laufzeit {}\n\n{cmd}",
+        percent(proc.sm_pct),
+        percent(proc.mem_bw_pct),
+        proc.pid,
+        or_dash(&proc.user),
+        percent(proc.cpu_pct),
+        or_dash(&proc.etime),
+    );
+    if !proc.model_files.is_empty() {
+        out.push_str("\n\nModelldateien:");
+        for f in proc.model_files.iter().take(6) {
+            out.push('\n');
+            out.push_str(f);
+        }
+        if proc.model_files.len() > 6 {
+            out.push_str(&format!("\n… und {} weitere", proc.model_files.len() - 6));
+        }
+    }
+    out
+}
+
+fn or_dash(s: &str) -> &str {
+    if s.is_empty() { "–" } else { s }
+}
+
+fn percent(v: Option<f32>) -> String {
+    v.map_or("–".into(), |v| format!("{v:.0} %"))
 }
 
 fn hline(ui: &mut egui::Ui, p: &Pal) {
@@ -648,6 +768,12 @@ fn mono(text: &str, color: Color32) -> RichText {
 
 fn gib(mib: Option<f32>) -> String {
     mib.map_or("–".into(), |m| format!("{:.1} GiB", m / 1024.0))
+}
+
+/// `63.9 / 95.6 GiB`
+fn gib_of(used: Option<f32>, total: Option<f32>) -> String {
+    let used = used.map_or("–".into(), |m| format!("{:.1}", m / 1024.0));
+    format!("{used} / {}", gib(total))
 }
 
 fn fmt_num(v: f32) -> String {

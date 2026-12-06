@@ -4,8 +4,11 @@ Kleines, plattformunabhängiges Desktop-Widget (Rust + egui), das die GPUs eines
 Remote-Hosts live anzeigt – ähnlich wie `nvitop`, aber als Mini-Fenster.
 
 - GPU-Auslastung, VRAM, Temperatur, Leistung, Lüfter pro GPU
-- Verlaufsgraph (Auslastung grün, VRAM blau)
-- Prozessliste (GPU, PID, User, VRAM, CPU, Laufzeit, Befehl)
+- Verlauf der letzten Stunde je Messwert, helles/dunkles Farbschema (`--theme`)
+- Prozessliste mit GPU-Auslastung je Prozess (`nvidia-smi pmon`), VRAM, Laufzeit, Nutzer
+- Modellerkennung über gemappte `.gguf`-/`.safetensors`-Dateien und die Befehlszeile;
+  für Prozesse anderer Nutzer ohne root nur über die Befehlszeile
+- API-Keys, Tokens und Passwörter in Befehlszeilen werden maskiert angezeigt
 - CPU- und RAM-Auslastung des Hosts
 
 ## Voraussetzungen
@@ -32,9 +35,9 @@ Im rahmenlosen Modus wird das Fenster über die Kopfzeile verschoben.
 ## Funktionsweise
 
 Es wird eine einzige SSH-Verbindung gehalten; per `sh -s` läuft auf dem Host eine
-Schleife, die regelmäßig `nvidia-smi --query-gpu/--query-compute-apps`, `ps`,
-`/proc/stat` und `/proc/meminfo` ausgibt. Bricht die Verbindung ab, wird mit
-Backoff (2 s … 30 s) neu verbunden.
+Schleife, die regelmäßig `nvidia-smi --query-gpu/--query-compute-apps`,
+`nvidia-smi pmon`, `ps`, `/proc/<pid>/cmdline`, `/proc/<pid>/maps`, `/proc/stat`
+und `/proc/meminfo` ausgibt. Bricht die Verbindung ab, wird mit Backoff (2 s … 30 s) neu verbunden.
 
 ## Build
 

@@ -12,6 +12,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::model::{CpuTicks, GpuInfo, GpuProcess, HostInfo, Snapshot};
+use crate::procinfo;
 
 /// Nachrichten vom SSH-Thread an die UI.
 #[derive(Debug)]
@@ -59,8 +60,19 @@ while :; do
   P=$(nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader,nounits 2>/dev/null)
   [ -n "$P" ] && printf '%s\n' "$P"
   echo @@PS
-  PIDS=$(printf '%s\n' "$P" | awk -F', *' 'NF>=2 && $2 ~ /^[0-9]+$/ {{print $2}}' | paste -sd, -)
+  PIDS=$(printf '%s\n' "$P" | awk -F', *' 'NF>=2 && $2 ~ /^[0-9]+$/ {{print $2}}' | sort -u | paste -sd, -)
   [ -n "$PIDS" ] && ps -o pid=,user:32=,pcpu=,etime=,comm= -p "$PIDS" 2>/dev/null
+  echo @@PMON
+  [ -n "$PIDS" ] && nvidia-smi pmon -c 1 -s u 2>/dev/null
+  echo @@CMD
+  for p in $(echo "$PIDS" | tr , ' '); do
+    printf '%s\t%s\n' "$p" "$(cat /proc/$p/cmdline 2>/dev/null | tr '\000\n' '\037 ' | cut -c1-4000)"
+  done
+  echo @@MAPS
+  for p in $(echo "$PIDS" | tr , ' '); do
+    grep -aoE '/.*(\.gguf|\.safetensors|/models--[^/]+/blobs/[^ ]+)' /proc/$p/maps 2>/dev/null | sort -u | head -n 200 |
+      while IFS= read -r f; do printf '%s\t%s\n' "$p" "$f"; done
+  done
   echo @@CPU
   head -n1 /proc/stat
   echo @@NCPU
@@ -170,10 +182,15 @@ fn run_once(
 
     let mut got_data = false;
     if let Some(out) = stdout {
-        let reader = BufReader::new(out);
+        let mut reader = BufReader::new(out);
+        let mut raw = Vec::new();
         let mut block: Vec<String> = Vec::new();
-        for line in reader.lines() {
-            let Ok(line) = line else { break };
+        // Byteweise lesen: Befehlszeilen müssen kein gültiges UTF-8 sein.
+        while matches!(reader.read_until(b'\n', &mut raw), Ok(n) if n > 0) {
+            let line = String::from_utf8_lossy(&raw)
+                .trim_end_matches(['\r', '\n'])
+                .to_string();
+            raw.clear();
             if line.trim() == "@@END" {
                 let snap = parse_snapshot(&block);
                 block.clear();
@@ -276,6 +293,35 @@ pub fn parse_ps_line(line: &str) -> Option<(u32, String, Option<f32>, String)> {
     Some((pid, user, cpu, etime))
 }
 
+/// Spaltenpositionen von `sm` und `mem` aus der pmon-Kopfzeile (`# gpu pid type sm mem …`).
+/// Je nach Treiber kommen Spalten hinzu, daher nicht fest verdrahtet.
+fn parse_pmon_header(line: &str) -> Option<(usize, usize)> {
+    let names: Vec<&str> = line.strip_prefix('#')?.split_whitespace().collect();
+    let pos = |n: &str| names.iter().position(|c| *c == n);
+    Some((pos("sm")?, pos("mem")?))
+}
+
+/// → (GPU, PID, sm %, mem %). `-` heißt: keine Aktivität im Messintervall.
+fn parse_pmon_line(line: &str, (sm, mem): (usize, usize)) -> Option<(u32, u32, f32, f32)> {
+    let f: Vec<&str> = line.split_whitespace().collect();
+    let pct = |i: usize| match *f.get(i)? {
+        "-" => Some(0.0),
+        v => num(v),
+    };
+    Some((
+        f.first()?.parse().ok()?,
+        f.get(1)?.parse().ok()?,
+        pct(sm)?,
+        pct(mem)?,
+    ))
+}
+
+/// `pid<TAB>wert`
+fn parse_pid_value(line: &str) -> Option<(u32, &str)> {
+    let (pid, value) = line.split_once('\t')?;
+    Some((pid.parse().ok()?, value))
+}
+
 /// `cpu  user nice system idle iowait irq softirq steal ...`
 pub fn parse_cpu_line(line: &str) -> Option<CpuTicks> {
     let mut it = line.split_whitespace();
@@ -305,6 +351,9 @@ pub fn parse_snapshot(lines: &[String]) -> Snapshot {
     let mut gpu_errors: Vec<&str> = Vec::new();
     let mut proc_lines: Vec<&str> = Vec::new();
     let mut ps_lines: Vec<&str> = Vec::new();
+    let mut pmon_lines: Vec<&str> = Vec::new();
+    let mut cmd_lines: Vec<&str> = Vec::new();
+    let mut map_lines: Vec<&str> = Vec::new();
 
     for line in lines {
         let l = line.trim();
@@ -313,6 +362,9 @@ pub fn parse_snapshot(lines: &[String]) -> Snapshot {
                 "GPU" => "gpu",
                 "PROC" => "proc",
                 "PS" => "ps",
+                "PMON" => "pmon",
+                "CMD" => "cmd",
+                "MAPS" => "maps",
                 "CPU" => "cpu",
                 "NCPU" => "ncpu",
                 "MEM" => "mem",
@@ -330,6 +382,9 @@ pub fn parse_snapshot(lines: &[String]) -> Snapshot {
             },
             "proc" => proc_lines.push(l),
             "ps" => ps_lines.push(l),
+            "pmon" => pmon_lines.push(l),
+            "cmd" => cmd_lines.push(l),
+            "maps" => map_lines.push(l),
             "cpu" => host.cpu_ticks = parse_cpu_line(l).or(host.cpu_ticks),
             "ncpu" => host.ncpu = l.parse().ok(),
             "mem" => {
@@ -350,13 +405,44 @@ pub fn parse_snapshot(lines: &[String]) -> Snapshot {
             snap.procs.push(p);
         }
     }
-    for l in ps_lines {
-        if let Some((pid, user, cpu, etime)) = parse_ps_line(l)
-            && let Some(p) = snap.procs.iter_mut().find(|p| p.pid == pid)
-        {
-            p.user = user;
+    // Ein Prozess kann auf mehreren GPUs laufen, daher immer alle Einträge füllen.
+    for (pid, user, cpu, etime) in ps_lines.into_iter().filter_map(parse_ps_line) {
+        for p in snap.procs.iter_mut().filter(|p| p.pid == pid) {
+            p.user = user.clone();
             p.cpu_pct = cpu;
-            p.etime = etime;
+            p.etime = etime.clone();
+        }
+    }
+    let mut pmon_cols = None;
+    for l in pmon_lines {
+        if l.starts_with('#') {
+            pmon_cols = pmon_cols.or_else(|| parse_pmon_header(l));
+        } else if let Some((gpu, pid, sm, mem)) = pmon_cols.and_then(|c| parse_pmon_line(l, c)) {
+            for p in snap
+                .procs
+                .iter_mut()
+                .filter(|p| p.pid == pid && p.gpu_index == Some(gpu))
+            {
+                p.sm_pct = Some(sm);
+                p.mem_bw_pct = Some(mem);
+            }
+        }
+    }
+    for (pid, file) in map_lines.into_iter().filter_map(parse_pid_value) {
+        for p in snap.procs.iter_mut().filter(|p| p.pid == pid) {
+            p.model_files.push(file.to_string());
+        }
+    }
+    for (pid, cmd) in cmd_lines.into_iter().filter_map(parse_pid_value) {
+        let args: Vec<String> = cmd
+            .trim_end_matches('\x1f')
+            .split('\x1f')
+            .map(String::from)
+            .collect();
+        for p in snap.procs.iter_mut().filter(|p| p.pid == pid) {
+            p.kind = procinfo::detect_kind(&args);
+            p.model = procinfo::detect_model(&p.model_files, &args);
+            p.args = procinfo::redact(&args);
         }
     }
     snap.procs.sort_by(|a, b| {
@@ -390,6 +476,16 @@ GPU-aaaa, 4321, ollama, 2400
 @@PS
  1234 alice    312  1-02:03:04 python3
  4321 ollama    5.0       12:34 ollama
+@@PMON
+# gpu         pid   type     sm    mem    enc    dec    command
+# Idx           #    C/G      %      %      %      %    name
+    0       1234     C     52     17      -      -    python3
+    0       4321     C      -      -      -      -    ollama
+@@CMD
+1234\tpython3\x1ftrain.py\x1f--api-key\x1fgeheim\x1f
+4321\t/usr/bin/ollama\x1frunner\x1f
+@@MAPS
+1234\t/data/org/my model/model-00001-of-00002.safetensors
 @@CPU
 cpu  100 0 100 700 100 0 0 0 0 0
 @@NCPU
@@ -418,7 +514,14 @@ MemAvailable:   16384000 kB
         assert_eq!(s.procs[0].cpu_pct, Some(312.0));
         assert_eq!(s.procs[0].etime, "1-02:03:04");
         assert_eq!(s.procs[0].gpu_index, Some(0));
+        assert_eq!(s.procs[0].sm_pct, Some(52.0));
+        assert_eq!(s.procs[0].mem_bw_pct, Some(17.0));
+        assert_eq!(s.procs[0].args.join(" "), "python3 train.py --api-key •••");
+        assert_eq!(s.procs[0].model.as_ref().unwrap().name, "my model");
         assert_eq!(s.procs[1].pid, 4321);
+        assert_eq!(s.procs[1].sm_pct, Some(0.0));
+        assert_eq!(s.procs[1].kind, Some("Ollama"));
+        assert_eq!(s.procs[2].sm_pct, None);
         assert_eq!(s.procs[2].gpu_index, Some(1));
         assert_eq!(s.procs[2].mem_mib, None);
 

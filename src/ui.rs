@@ -11,6 +11,7 @@ use eframe::egui::{
     Stroke, TextStyle, Vec2, ViewportCommand, WindowLevel,
 };
 
+use crate::desktop;
 use crate::model::{CpuTicks, GpuInfo, GpuProcess, Series, Snapshot};
 use crate::remote::{Msg, RemoteHandle};
 use crate::theme::{self, Pal, SEMIBOLD};
@@ -256,10 +257,48 @@ impl App {
 
         if self.borderless && !self.locked {
             let drag = ui.interact(resp.rect, ui.scope_id().with("drag"), Sense::drag());
-            if drag.drag_started() {
-                ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
-            }
+            handle_drag(
+                ui.ctx(),
+                &drag,
+                desktop::Drag::BeginMove,
+                ViewportCommand::StartDrag,
+            );
         }
+    }
+
+    /// Griff zum Vergrößern in der unteren rechten Ecke (randloses Fenster).
+    fn resize_grip(&self, ctx: &egui::Context, p: &Pal) {
+        const G: f32 = 16.0;
+        egui::Area::new(egui::Id::unique("resize_grip"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(ctx.content_rect().max - Vec2::splat(G))
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(G), Sense::drag());
+                let resp = resp
+                    .on_hover_cursor(egui::CursorIcon::ResizeNwSe)
+                    .on_hover_text("Größe ändern");
+                let color = if resp.hovered() || resp.dragged() {
+                    p.text
+                } else {
+                    p.muted
+                };
+                for i in 1..=3 {
+                    let o = i as f32 * 4.0;
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(rect.max.x - o, rect.max.y - 2.0),
+                            egui::pos2(rect.max.x - 2.0, rect.max.y - o),
+                        ],
+                        Stroke::new(1.2, color),
+                    );
+                }
+                handle_drag(
+                    ctx,
+                    &resp,
+                    desktop::Drag::BeginResize,
+                    ViewportCommand::BeginResize(egui::viewport::ResizeDirection::SouthEast),
+                );
+            });
     }
 
     fn gpu_section(&self, ui: &mut egui::Ui, p: &Pal, g: &GpuInfo) {
@@ -521,6 +560,11 @@ impl eframe::App for App {
                         self.host_section(ui, &p, &snap);
                     });
             });
+
+        if self.borderless && !self.locked {
+            let ctx = ui.ctx().clone();
+            self.resize_grip(&ctx, &p);
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -532,6 +576,31 @@ impl eframe::App for App {
 
 // ---------------------------------------------------------------------------
 // Bausteine
+
+/// Mindestgröße des Fensters (Punkte)
+pub const MIN_SIZE: [f32; 2] = [320.0, 200.0];
+
+/// Ziehen an Kopfzeile/Eckgriff: im Windows-Widget-Modus selbst erledigt,
+/// sonst über das System (`fallback`).
+fn handle_drag(
+    ctx: &egui::Context,
+    resp: &egui::Response,
+    begin: desktop::Drag,
+    fallback: ViewportCommand,
+) {
+    if resp.drag_started() && !desktop::drag(begin) {
+        ctx.send_viewport_cmd(fallback);
+    }
+    if resp.dragged() {
+        let s = ctx.pixels_per_point();
+        desktop::drag(desktop::Drag::Update {
+            min: [(MIN_SIZE[0] * s) as i32, (MIN_SIZE[1] * s) as i32],
+        });
+    }
+    if resp.drag_stopped() {
+        desktop::drag(desktop::Drag::End);
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Col {

@@ -47,6 +47,7 @@ und blendet es aus Taskleiste/Alt-Tab aus. „Desktop anzeigen“ lässt es steh
   (Windows: `%APPDATA%\gpuremmon\`, sonst `$XDG_CONFIG_HOME/gpuremmon/` bzw.
   `~/.config/gpuremmon/`). `--pos`/`--size` haben Vorrang; mit `--pos` ist das
   Fenster gesperrt.
+- Verschieben an der Kopfzeile, Größe ändern am Griff unten rechts.
 - Rechtsklick → „Position sperren“: Verschieben/Größe ändern aus, bleibt gespeichert.
 
 Plattformen:

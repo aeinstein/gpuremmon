@@ -1,6 +1,6 @@
 [package]
 name = "gpuremmon"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "Mini-Widget: GPU-Monitor (nvitop-artig) für einen Remote-Host via SSH + nvidia-smi"
 

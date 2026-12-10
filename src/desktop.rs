@@ -19,17 +19,19 @@
 
 #[cfg(windows)]
 mod imp {
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallWindowProcW, EVENT_SYSTEM_FOREGROUND, FindWindowW, GWL_EXSTYLE, GWLP_HWNDPARENT,
-        GWLP_WNDPROC, GetClassNameW, GetWindowLongPtrW, HWND_BOTTOM, IsIconic, IsWindowVisible,
-        MA_NOACTIVATE, PostMessageW, STYLESTRUCT, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-        SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOWPOS,
-        WINEVENT_OUTOFCONTEXT, WM_APP, WM_MOUSEACTIVATE, WM_STYLECHANGING, WM_WINDOWPOSCHANGED,
-        WM_WINDOWPOSCHANGING, WNDPROC, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        GWLP_WNDPROC, GetClassNameW, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HWND_BOTTOM,
+        IsIconic, IsWindowVisible, MA_NOACTIVATE, PostMessageW, STYLESTRUCT, SW_SHOWNOACTIVATE,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
+        ShowWindow, WINDOWPOS, WINEVENT_OUTOFCONTEXT, WM_APP, WM_MOUSEACTIVATE, WM_STYLECHANGING,
+        WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WNDPROC, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW,
     };
 
     /// Ursprüngliche Fensterprozedur (von winit)
@@ -42,7 +44,69 @@ mod imp {
     /// Nachgereichte Aufforderung, das Fenster wieder nach unten zu schieben
     const WM_SINK: u32 = WM_APP + 0x51;
 
+    /// Laufendes Ziehen: Größe ändern?, Mauszeiger und Fensterrechteck beim Start
+    static DRAG: Mutex<Option<(bool, POINT, RECT)>> = Mutex::new(None);
+
     const EX_FORCE: u32 = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+
+    fn widget() -> Option<HWND> {
+        let w = WIDGET.load(Ordering::Relaxed) as HWND;
+        (!w.is_null()).then_some(w)
+    }
+
+    fn cursor() -> POINT {
+        let mut p = POINT { x: 0, y: 0 };
+        unsafe { GetCursorPos(&mut p) };
+        p
+    }
+
+    /// Eigenes Verschieben/Größe ändern: Windows' Schleife dafür (winits
+    /// `drag_window`/`drag_resize_window`) startet bei einem nie aktivierten Fenster nicht.
+    pub fn drag(phase: super::Drag) -> bool {
+        let Some(w) = widget() else {
+            return false;
+        };
+        let mut st = DRAG.lock().unwrap_or_else(|e| e.into_inner());
+        match phase {
+            super::Drag::BeginMove | super::Drag::BeginResize => {
+                let mut r = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                unsafe { GetWindowRect(w, &mut r) };
+                let resize = matches!(phase, super::Drag::BeginResize);
+                *st = Some((resize, cursor(), r));
+            }
+            super::Drag::Update { min } => {
+                if let Some((resize, c0, r0)) = *st {
+                    let c = cursor();
+                    let (dx, dy) = (c.x - c0.x, c.y - c0.y);
+                    let (x, y, cx, cy, flags) = if resize {
+                        let cx = (r0.right - r0.left + dx).max(min[0]);
+                        let cy = (r0.bottom - r0.top + dy).max(min[1]);
+                        (0, 0, cx, cy, SWP_NOMOVE)
+                    } else {
+                        (r0.left + dx, r0.top + dy, 0, 0, SWP_NOSIZE)
+                    };
+                    unsafe {
+                        SetWindowPos(
+                            w,
+                            std::ptr::null_mut(),
+                            x,
+                            y,
+                            cx,
+                            cy,
+                            flags | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+            }
+            super::Drag::End => *st = None,
+        }
+        true
+    }
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -113,10 +177,9 @@ mod imp {
         if class != "WorkerW" && class != "Progman" {
             return;
         }
-        let w = WIDGET.load(Ordering::Relaxed) as HWND;
-        if w.is_null() {
+        let Some(w) = widget() else {
             return;
-        }
+        };
         unsafe {
             if IsIconic(w) != 0 || IsWindowVisible(w) == 0 {
                 ShowWindow(w, SW_SHOWNOACTIVATE);
@@ -204,6 +267,30 @@ mod imp {
             let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
             let _: bool = msg_send![app, setActivationPolicy: ACTIVATION_POLICY_ACCESSORY];
         }
+    }
+}
+
+/// Phase beim Verschieben (Kopfzeile) bzw. Größe ändern (Eckgriff)
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum Drag {
+    BeginMove,
+    BeginResize,
+    /// Mauszeiger gewandert; `min`: Mindestgröße des Fensters in Pixeln
+    Update {
+        min: [i32; 2],
+    },
+    End,
+}
+
+/// Verschiebt bzw. vergrößert das Widget selbst (Windows-Widget-Modus). `false`:
+/// hier nicht zuständig, der Aufrufer nutzt das System (`StartDrag`/`BeginResize`).
+pub fn drag(phase: Drag) -> bool {
+    #[cfg(windows)]
+    return imp::drag(phase);
+    #[cfg(not(windows))]
+    {
+        let _ = phase;
+        false
     }
 }
 

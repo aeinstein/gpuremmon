@@ -89,7 +89,7 @@ fn main() -> anyhow::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(format!("GPU – {}", args.host))
         .with_inner_size(size)
-        .with_min_inner_size([320.0, 200.0])
+        .with_min_inner_size(ui::MIN_SIZE)
         .with_decorations(!borderless);
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));

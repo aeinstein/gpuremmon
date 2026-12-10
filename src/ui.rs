@@ -14,6 +14,7 @@ use eframe::egui::{
 use crate::model::{CpuTicks, GpuInfo, GpuProcess, Series, Snapshot};
 use crate::remote::{Msg, RemoteHandle};
 use crate::theme::{self, Pal, SEMIBOLD};
+use crate::winpos::{self, Saved};
 
 const HINT_UTIL: &str = "Anteil der Zeit, in der im letzten Messintervall ein Kernel auf der GPU lief \
 (nvidia-smi utilization.gpu) — kein Maß für die Auslastung der Rechenwerke.";
@@ -39,6 +40,16 @@ struct GpuHistory {
     temp: Series,
 }
 
+/// Fensterverhalten (aus der Kommandozeile)
+pub struct WindowMode {
+    pub borderless: bool,
+    pub on_top: bool,
+    /// Desktop-Widget-Modus (Position wird gespeichert)
+    pub widget: bool,
+    /// Position/Größe gesperrt
+    pub locked: bool,
+}
+
 pub struct App {
     host: String,
     interval: f32,
@@ -46,6 +57,11 @@ pub struct App {
     _remote: RemoteHandle,
     borderless: bool,
     on_top: bool,
+    widget: bool,
+    locked: bool,
+    /// Zuletzt gesehene Fenstergeometrie und Zeitpunkt der letzten Änderung
+    geom: Option<Saved>,
+    geom_dirty: Option<Instant>,
     history_len: usize,
 
     status: Status,
@@ -66,8 +82,7 @@ impl App {
         interval: f32,
         rx: Receiver<Msg>,
         remote: RemoteHandle,
-        borderless: bool,
-        on_top: bool,
+        mode: WindowMode,
     ) -> Self {
         // Verlauf: letzte Stunde.
         let history_len = ((3600.0 / interval).round() as usize).clamp(60, 7200);
@@ -76,8 +91,12 @@ impl App {
             interval,
             rx,
             _remote: remote,
-            borderless,
-            on_top,
+            borderless: mode.borderless,
+            on_top: mode.on_top,
+            widget: mode.widget,
+            locked: mode.locked,
+            geom: None,
+            geom_dirty: None,
             history_len,
             status: Status::Connecting,
             snap: None,
@@ -89,6 +108,44 @@ impl App {
             gpu_hist: BTreeMap::new(),
             proc_hist: BTreeMap::new(),
         }
+    }
+
+    /// Widget-Modus: Fenstergeometrie beobachten und nach kurzer Ruhe speichern.
+    fn track_geometry(&mut self, ctx: &egui::Context) {
+        if !self.widget {
+            return;
+        }
+        let (outer, inner) = ctx.input(|i| (i.viewport().outer_rect, i.viewport().inner_rect));
+        let (Some(outer), Some(inner)) = (outer, inner) else {
+            return;
+        };
+        let now = Saved {
+            pos: [outer.min.x, outer.min.y],
+            size: [inner.width(), inner.height()],
+            locked: self.locked,
+        };
+        match self.geom {
+            None => self.geom = Some(now),
+            Some(g) if g != now => {
+                self.geom = Some(now);
+                self.geom_dirty = Some(Instant::now());
+            }
+            _ => {}
+        }
+        if let Some(t) = self.geom_dirty {
+            if t.elapsed() >= Duration::from_secs(1) {
+                self.save_geometry();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(300));
+            }
+        }
+    }
+
+    fn save_geometry(&mut self) {
+        if let Some(g) = self.geom {
+            winpos::save(&self.host, &g);
+        }
+        self.geom_dirty = None;
     }
 
     fn drain(&mut self) {
@@ -197,7 +254,7 @@ impl App {
             })
             .response;
 
-        if self.borderless {
+        if self.borderless && !self.locked {
             let drag = ui.interact(resp.rect, ui.scope_id().with("drag"), Sense::drag());
             if drag.drag_started() {
                 ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
@@ -400,6 +457,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain();
+        self.track_geometry(ui.ctx());
         ui.ctx().request_repaint_after(Duration::from_secs(1));
         let p = theme::pal(ui.ctx().theme());
 
@@ -410,7 +468,16 @@ impl eframe::App for App {
                 // damit die Widgets darüber Vorrang haben.
                 let bg = ui.interact(ui.max_rect(), ui.scope_id().with("bg"), Sense::click());
                 bg.context_menu(|ui| {
-                    if ui
+                    if self.widget {
+                        if ui.checkbox(&mut self.locked, "Position sperren").changed() {
+                            ui.ctx()
+                                .send_viewport_cmd(ViewportCommand::Resizable(!self.locked));
+                            if let Some(g) = &mut self.geom {
+                                g.locked = self.locked;
+                            }
+                            self.save_geometry();
+                        }
+                    } else if ui
                         .checkbox(&mut self.on_top, "Immer im Vordergrund")
                         .changed()
                     {
@@ -454,6 +521,12 @@ impl eframe::App for App {
                         self.host_section(ui, &p, &snap);
                     });
             });
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.geom_dirty.is_some() {
+            self.save_geometry();
+        }
     }
 }
 

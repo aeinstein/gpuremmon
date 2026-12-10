@@ -32,6 +32,32 @@ gpuremmon --ssh-arg=-p --ssh-arg=2222
 Rechtsklick ins Fenster: „Immer im Vordergrund“ umschalten / Beenden.
 Im rahmenlosen Modus wird das Fenster über die Kopfzeile verschoben.
 
+### Desktop-Widget
+
+```sh
+gpuremmon --widget                                # Position wird gemerkt
+gpuremmon --widget --pos 1600,40 --size 420,600   # feste Position/Größe
+```
+
+`--widget` macht das Fenster randlos, legt es in der Stapelreihenfolge immer ganz
+nach unten (alle anderen Fenster liegen darüber, es kommt nie selbst nach vorne)
+und blendet es aus Taskleiste/Alt-Tab aus. „Desktop anzeigen“ lässt es stehen.
+
+- Position und Größe werden in `widget-<host>.txt` gespeichert
+  (Windows: `%APPDATA%\gpuremmon\`, sonst `$XDG_CONFIG_HOME/gpuremmon/` bzw.
+  `~/.config/gpuremmon/`). `--pos`/`--size` haben Vorrang; mit `--pos` ist das
+  Fenster gesperrt.
+- Rechtsklick → „Position sperren“: Verschieben/Größe ändern aus, bleibt gespeichert.
+
+Plattformen:
+
+| | |
+|---|---|
+| Windows | vollständig (Fenster dem Desktop unterstellt, nie aktiviert, immer `HWND_BOTTOM`) |
+| macOS | Fensterebene über den Schreibtisch-Symbolen, alle Spaces, bleibt bei „Schreibtisch anzeigen“ stehen, kein Dock-Symbol |
+| Linux/X11 | Fenstertyp *Desktop* + *below*; Umsetzung hängt vom Fenstermanager ab, Verschieben per Maus wird ggf. verweigert → `--pos` nutzen |
+| Linux/Wayland | keine Wirkung (Wayland erlaubt normalen Fenstern keine Stapelsteuerung) |
+
 ## Funktionsweise
 
 Es wird eine einzige SSH-Verbindung gehalten; per `sh -s` läuft auf dem Host eine

@@ -1,6 +1,6 @@
 [package]
 name = "gpuremmon"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Mini-Widget: GPU-Monitor (nvitop-artig) für einen Remote-Host via SSH + nvidia-smi"
 
@@ -13,6 +13,20 @@ eframe = { version = "0.38.0", default-features = false, features = [
     "x11",
     "wayland",
 ] }
+raw-window-handle = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Accessibility",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+
+[build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 opt-level = "s"

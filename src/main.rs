@@ -74,7 +74,11 @@ fn main() -> anyhow::Result<()> {
     let borderless = args.borderless || args.widget;
 
     // Vorrang: CLI > gespeichert (nur Widget-Modus) > Standard
-    let saved = if args.widget { winpos::load(&args.host) } else { None };
+    let saved = if args.widget {
+        winpos::load(&args.host)
+    } else {
+        None
+    };
     let pos = args.pos.or(saved.map(|s| s.pos));
     let size = args
         .size

@@ -26,8 +26,8 @@ mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallWindowProcW, EVENT_SYSTEM_FOREGROUND, FindWindowW, GWL_EXSTYLE, GWLP_HWNDPARENT,
         GWLP_WNDPROC, GetClassNameW, GetWindowLongPtrW, HWND_BOTTOM, IsIconic, IsWindowVisible,
-        MA_NOACTIVATE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-        PostMessageW, STYLESTRUCT, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOWPOS,
+        MA_NOACTIVATE, PostMessageW, STYLESTRUCT, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOWPOS,
         WINEVENT_OUTOFCONTEXT, WM_APP, WM_MOUSEACTIVATE, WM_STYLECHANGING, WM_WINDOWPOSCHANGED,
         WM_WINDOWPOSCHANGING, WNDPROC, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
@@ -138,7 +138,11 @@ mod imp {
 
             // Erweiterte Stile: nie aktivieren, kein Taskleisten-/Alt-Tab-Eintrag
             let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
-            SetWindowLongPtrW(h, GWL_EXSTYLE, ((ex | EX_FORCE) & !WS_EX_APPWINDOW) as isize);
+            SetWindowLongPtrW(
+                h,
+                GWL_EXSTYLE,
+                ((ex | EX_FORCE) & !WS_EX_APPWINDOW) as isize,
+            );
 
             // Dem Desktop unterstellen → übersteht Win+D
             let progman = FindWindowW(wide("Progman").as_ptr(), std::ptr::null());

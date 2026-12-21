@@ -754,8 +754,12 @@ fn tile(ui: &mut egui::Ui, p: &Pal, t: &Tile<'_>, history_len: usize) {
                 );
             });
         });
-        if let Some(f) = t.frac {
-            bar(ui, p, f);
+        // Platz für den Balken immer belegen, damit alle Kacheln gleich hoch sind.
+        match t.frac {
+            Some(f) => bar(ui, p, f),
+            None => {
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.0), Sense::hover());
+            }
         }
         if !t.series.is_empty() {
             let (rect, _) =

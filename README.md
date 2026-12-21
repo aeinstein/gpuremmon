@@ -5,11 +5,12 @@ Remote-Hosts live anzeigt – ähnlich wie `nvitop`, aber als Mini-Fenster.
 
 - GPU-Auslastung, VRAM, Temperatur, Leistung, Lüfter pro GPU
 - Verlauf der letzten Stunde je Messwert, helles/dunkles Farbschema (`--theme`)
-- Prozessliste mit GPU-Auslastung je Prozess (`nvidia-smi pmon`), VRAM, Laufzeit, Nutzer
+- Prozessliste aller GPU-Prozesse (Compute und Grafik, z. B. Xorg, Browser, Steam) mit
+  GPU-Auslastung je Prozess (`nvidia-smi pmon`), VRAM, Laufzeit, Nutzer
 - Modellerkennung über gemappte `.gguf`-/`.safetensors`-Dateien und die Befehlszeile;
   für Prozesse anderer Nutzer ohne root nur über die Befehlszeile
 - API-Keys, Tokens und Passwörter in Befehlszeilen werden maskiert angezeigt
-- CPU- und RAM-Auslastung des Hosts
+- CPU-, RAM- und Swap-Auslastung des Hosts, Datenträger-Durchsatz (Lesen/Schreiben)
 
 ## Voraussetzungen
 
@@ -62,9 +63,9 @@ Plattformen:
 ## Funktionsweise
 
 Es wird eine einzige SSH-Verbindung gehalten; per `sh -s` läuft auf dem Host eine
-Schleife, die regelmäßig `nvidia-smi --query-gpu/--query-compute-apps`,
-`nvidia-smi pmon`, `ps`, `/proc/<pid>/cmdline`, `/proc/<pid>/maps`, `/proc/stat`
-und `/proc/meminfo` ausgibt. Bricht die Verbindung ab, wird mit Backoff (2 s … 30 s) neu verbunden.
+Schleife, die regelmäßig `nvidia-smi --query-gpu`, `nvidia-smi -q -d PIDS`,
+`nvidia-smi pmon`, `ps`, `/proc/<pid>/cmdline`, `/proc/<pid>/maps`, `/proc/stat`,
+`/proc/meminfo`, `/proc/diskstats` und `/proc/uptime` ausgibt. Bricht die Verbindung ab, wird mit Backoff (2 s … 30 s) neu verbunden.
 
 ## Build
 

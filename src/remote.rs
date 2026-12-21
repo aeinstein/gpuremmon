@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use crate::model::{CpuTicks, GpuInfo, GpuProcess, HostInfo, Snapshot};
+use crate::model::{CpuTicks, DiskTicks, GpuInfo, GpuProcess, HostInfo, Snapshot};
 use crate::procinfo;
 
 /// Nachrichten vom SSH-Thread an die UI.
@@ -45,7 +45,7 @@ impl Drop for RemoteHandle {
     }
 }
 
-const GPU_FIELDS: &str = "index,uuid,name,utilization.gpu,memory.used,memory.total,\
+const GPU_FIELDS: &str = "index,uuid,pci.bus_id,name,utilization.gpu,memory.used,memory.total,\
 temperature.gpu,power.draw,power.limit,fan.speed";
 
 /// Shell-Skript, das per `sh -s` über stdin an den Host geht (kein Quoting-Ärger,
@@ -57,10 +57,10 @@ while :; do
   echo @@GPU
   nvidia-smi --query-gpu={GPU_FIELDS} --format=csv,noheader,nounits 2>&1
   echo @@PROC
-  P=$(nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader,nounits 2>/dev/null)
+  P=$(nvidia-smi -q -d PIDS 2>/dev/null | grep -E '^GPU |Process ID|^ +Type|^ +Name|Used GPU Memory')
   [ -n "$P" ] && printf '%s\n' "$P"
   echo @@PS
-  PIDS=$(printf '%s\n' "$P" | awk -F', *' 'NF>=2 && $2 ~ /^[0-9]+$/ {{print $2}}' | sort -u | paste -sd, -)
+  PIDS=$(printf '%s\n' "$P" | awk -F': *' '/Process ID/ && $2 ~ /^[0-9]+$/ {{print $2}}' | sort -u | paste -sd, -)
   [ -n "$PIDS" ] && ps -o pid=,user:32=,pcpu=,etime=,comm= -p "$PIDS" 2>/dev/null
   echo @@PMON
   [ -n "$PIDS" ] && nvidia-smi pmon -c 1 -s u 2>/dev/null
@@ -78,7 +78,11 @@ while :; do
   echo @@NCPU
   nproc 2>/dev/null
   echo @@MEM
-  grep -E '^(MemTotal|MemAvailable):' /proc/meminfo
+  grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo
+  echo @@IO
+  awk '$3 ~ /^(sd[a-z]+|nvme[0-9]+n[0-9]+|vd[a-z]+|xvd[a-z]+|hd[a-z]+|mmcblk[0-9]+)$/ {{r+=$6; w+=$10}} END {{printf "%.0f %.0f\n", r, w}}' /proc/diskstats
+  echo @@UPTIME
+  cut -d' ' -f1 /proc/uptime
   echo @@END
   sleep {interval_secs}
 done
@@ -244,15 +248,16 @@ fn csv_fields(line: &str) -> Vec<&str> {
 
 pub fn parse_gpu_line(line: &str) -> Option<GpuInfo> {
     let f = csv_fields(line);
-    if f.len() < 10 {
+    if f.len() < 11 {
         return None;
     }
     let n = f.len();
-    // Der Name könnte theoretisch Kommas enthalten → alles zwischen uuid und util.
-    let name = f[2..n - 7].join(", ");
+    // Der Name könnte theoretisch Kommas enthalten → alles zwischen Bus-ID und util.
+    let name = f[3..n - 7].join(", ");
     Some(GpuInfo {
         index: f[0].parse().ok()?,
         uuid: f[1].to_string(),
+        bus_id: f[2].to_string(),
         name,
         util: num(f[n - 7]),
         mem_used: num(f[n - 6]),
@@ -264,23 +269,58 @@ pub fn parse_gpu_line(line: &str) -> Option<GpuInfo> {
     })
 }
 
-/// `gpu_uuid, pid, process_name, used_memory`
-pub fn parse_proc_line(line: &str, gpus: &[GpuInfo]) -> Option<GpuProcess> {
-    let f = csv_fields(line);
-    if f.len() < 4 {
-        return None;
+/// GPU-Prozesse aus `nvidia-smi -q -d PIDS` (gefiltert auf die Zeilen `GPU <bus-id>`,
+/// `Process ID`, `Type`, `Name`, `Used GPU Memory`). Enthält – anders als
+/// `--query-compute-apps` – auch Grafikprozesse (Typ `G`, z. B. Xorg, Browser, Steam).
+pub fn parse_pids(lines: &[&str], gpus: &[GpuInfo]) -> Vec<GpuProcess> {
+    let mut out: Vec<GpuProcess> = Vec::new();
+    // Bei nur einer GPU ist die Zuordnung eindeutig, auch ohne passende Bus-ID.
+    let mut gpu_index = (gpus.len() == 1).then(|| gpus[0].index);
+    for l in lines {
+        let l = l.trim();
+        if let Some(bus) = l.strip_prefix("GPU ") {
+            let bus = bus.trim();
+            gpu_index = gpus
+                .iter()
+                .find(|g| g.bus_id.eq_ignore_ascii_case(bus))
+                .map(|g| g.index)
+                .or((gpus.len() == 1).then(|| gpus[0].index));
+            continue;
+        }
+        let Some((key, value)) = l.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "Process ID" => {
+                if let Ok(pid) = value.parse() {
+                    out.push(GpuProcess {
+                        gpu_index,
+                        pid,
+                        ..Default::default()
+                    });
+                }
+            }
+            "Type" => {
+                if let Some(p) = out.last_mut() {
+                    p.ptype = value.to_string();
+                }
+            }
+            "Name" => {
+                if let Some(p) = out.last_mut() {
+                    p.name = value.rsplit('/').next().unwrap_or(value).to_string();
+                    p.path = value.to_string();
+                }
+            }
+            "Used GPU Memory" => {
+                if let Some(p) = out.last_mut() {
+                    p.mem_mib = value.strip_suffix("MiB").and_then(num);
+                }
+            }
+            _ => {}
+        }
     }
-    let n = f.len();
-    let path = f[2..n - 1].join(", ");
-    let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-    Some(GpuProcess {
-        gpu_index: gpus.iter().find(|g| g.uuid == f[0]).map(|g| g.index),
-        pid: f[1].parse().ok()?,
-        name,
-        path,
-        mem_mib: num(f[n - 1]),
-        ..Default::default()
-    })
+    out
 }
 
 /// `pid user pcpu etime comm`
@@ -344,6 +384,12 @@ fn parse_meminfo_line(line: &str) -> Option<(&str, u64)> {
     Some((key.trim(), v))
 }
 
+/// `gelesene_sektoren geschriebene_sektoren`
+fn parse_io_line(line: &str) -> Option<(u64, u64)> {
+    let mut it = line.split_whitespace();
+    Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+}
+
 pub fn parse_snapshot(lines: &[String]) -> Snapshot {
     let mut snap = Snapshot::default();
     let mut host = HostInfo::default();
@@ -354,6 +400,7 @@ pub fn parse_snapshot(lines: &[String]) -> Snapshot {
     let mut pmon_lines: Vec<&str> = Vec::new();
     let mut cmd_lines: Vec<&str> = Vec::new();
     let mut map_lines: Vec<&str> = Vec::new();
+    let mut uptime: Option<f64> = None;
 
     for line in lines {
         let l = line.trim();
@@ -368,6 +415,8 @@ pub fn parse_snapshot(lines: &[String]) -> Snapshot {
                 "CPU" => "cpu",
                 "NCPU" => "ncpu",
                 "MEM" => "mem",
+                "IO" => "io",
+                "UPTIME" => "uptime",
                 _ => "",
             };
             continue;
@@ -392,19 +441,32 @@ pub fn parse_snapshot(lines: &[String]) -> Snapshot {
                     match k {
                         "MemTotal" => host.mem_total_kib = Some(v),
                         "MemAvailable" => host.mem_avail_kib = Some(v),
+                        "SwapTotal" => host.swap_total_kib = Some(v),
+                        "SwapFree" => host.swap_free_kib = Some(v),
                         _ => {}
                     }
                 }
             }
+            "io" => {
+                if let Some((r, w)) = parse_io_line(l) {
+                    host.disk = Some(DiskTicks {
+                        read_sectors: r,
+                        write_sectors: w,
+                        uptime: 0.0,
+                    });
+                }
+            }
+            "uptime" => uptime = l.parse::<f64>().ok(),
             _ => {}
         }
     }
+    // Ohne Zeitbasis kein Durchsatz
+    host.disk = match (host.disk, uptime) {
+        (Some(d), Some(t)) => Some(DiskTicks { uptime: t, ..d }),
+        _ => None,
+    };
 
-    for l in proc_lines {
-        if let Some(p) = parse_proc_line(l, &snap.gpus) {
-            snap.procs.push(p);
-        }
-    }
+    snap.procs = parse_pids(&proc_lines, &snap.gpus);
     // Ein Prozess kann auf mehreren GPUs laufen, daher immer alle Einträge füllen.
     for (pid, user, cpu, etime) in ps_lines.into_iter().filter_map(parse_ps_line) {
         for p in snap.procs.iter_mut().filter(|p| p.pid == pid) {
@@ -467,12 +529,27 @@ mod tests {
     }
 
     const SAMPLE: &str = "@@GPU
-0, GPU-aaaa, NVIDIA GeForce RTX 4090, 87, 20480, 24564, 71, 312.45, 450.00, 45
-1, GPU-bbbb, NVIDIA A100-SXM4-40GB, 0, 4, 40960, 34, 55.10, 400.00, [N/A]
+0, GPU-aaaa, 00000000:01:00.0, NVIDIA GeForce RTX 4090, 87, 20480, 24564, 71, 312.45, 450.00, 45
+1, GPU-bbbb, 00000000:02:00.0, NVIDIA A100-SXM4-40GB, 0, 4, 40960, 34, 55.10, 400.00, [N/A]
 @@PROC
-GPU-aaaa, 1234, /usr/bin/python3, 18000
-GPU-bbbb, 999, /opt/foo/bar, [N/A]
-GPU-aaaa, 4321, ollama, 2400
+GPU 00000000:01:00.0
+        Process ID                        : 1234
+            Type                          : C
+            Name                          : /usr/bin/python3
+            Used GPU Memory               : 18000 MiB
+        Process ID                        : 4321
+            Type                          : C
+            Name                          : ollama
+            Used GPU Memory               : 2400 MiB
+        Process ID                        : 777
+            Type                          : G
+            Name                          : ./steamwebhelper
+            Used GPU Memory               : 65 MiB
+GPU 00000000:02:00.0
+        Process ID                        : 999
+            Type                          : C
+            Name                          : /opt/foo/bar
+            Used GPU Memory               : N/A
 @@PS
  1234 alice    312  1-02:03:04 python3
  4321 ollama    5.0       12:34 ollama
@@ -493,6 +570,12 @@ cpu  100 0 100 700 100 0 0 0 0 0
 @@MEM
 MemTotal:       65536000 kB
 MemAvailable:   16384000 kB
+SwapTotal:       8388608 kB
+SwapFree:        6291456 kB
+@@IO
+2000 1000
+@@UPTIME
+12345.67
 ";
 
     #[test]
@@ -506,7 +589,7 @@ MemAvailable:   16384000 kB
         assert_eq!(g0.power, Some(312.45));
         assert_eq!(s.gpus[1].fan, None);
 
-        assert_eq!(s.procs.len(), 3);
+        assert_eq!(s.procs.len(), 4);
         // nach VRAM sortiert
         assert_eq!(s.procs[0].pid, 1234);
         assert_eq!(s.procs[0].user, "alice");
@@ -521,11 +604,26 @@ MemAvailable:   16384000 kB
         assert_eq!(s.procs[1].pid, 4321);
         assert_eq!(s.procs[1].sm_pct, Some(0.0));
         assert_eq!(s.procs[1].kind, Some("Ollama"));
-        assert_eq!(s.procs[2].sm_pct, None);
-        assert_eq!(s.procs[2].gpu_index, Some(1));
-        assert_eq!(s.procs[2].mem_mib, None);
+        // Grafikprozess (fehlte mit --query-compute-apps)
+        assert_eq!(s.procs[2].pid, 777);
+        assert_eq!(s.procs[2].ptype, "G");
+        assert_eq!(s.procs[2].name, "steamwebhelper");
+        assert_eq!(s.procs[2].mem_mib, Some(65.0));
+        assert_eq!(s.procs[2].gpu_index, Some(0));
+        assert_eq!(s.procs[3].sm_pct, None);
+        assert_eq!(s.procs[3].gpu_index, Some(1));
+        assert_eq!(s.procs[3].mem_mib, None);
 
         assert_eq!(s.host.ncpu, Some(32));
+        assert!((s.host.swap_frac().unwrap() - 0.25).abs() < 1e-4);
+        assert_eq!(
+            s.host.disk,
+            Some(DiskTicks {
+                read_sectors: 2000,
+                write_sectors: 1000,
+                uptime: 12345.67
+            })
+        );
         assert_eq!(s.host.mem_total_kib, Some(65_536_000));
         let frac = s.host.mem_frac().unwrap();
         assert!((frac - 0.75).abs() < 1e-4);
@@ -545,6 +643,34 @@ MemAvailable:   16384000 kB
         ));
         assert!(s.gpus.is_empty());
         assert!(s.remote_error.unwrap().contains("NVIDIA-SMI has failed"));
+    }
+
+    #[test]
+    fn single_gpu_without_matching_bus_id() {
+        let gpus = [GpuInfo {
+            index: 0,
+            bus_id: "00000000:01:00.0".into(),
+            ..Default::default()
+        }];
+        let p = parse_pids(&["GPU 0000:01:00.0", "Process ID : 5", "Type : G"], &gpus);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].gpu_index, Some(0));
+    }
+
+    #[test]
+    fn disk_rate() {
+        let a = DiskTicks {
+            read_sectors: 0,
+            write_sectors: 0,
+            uptime: 100.0,
+        };
+        let b = DiskTicks {
+            read_sectors: 2048,
+            write_sectors: 4096,
+            uptime: 102.0,
+        };
+        assert_eq!(b.rate_since(&a), Some((524_288.0, 1_048_576.0)));
+        assert_eq!(a.rate_since(&b), None);
     }
 
     #[test]

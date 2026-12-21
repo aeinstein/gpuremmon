@@ -8,6 +8,8 @@ use crate::procinfo::ModelRef;
 pub struct GpuInfo {
     pub index: u32,
     pub uuid: String,
+    /// PCI-Bus-ID, z. B. `00000000:01:00.0`
+    pub bus_id: String,
     pub name: String,
     /// GPU-Auslastung in %
     pub util: Option<f32>,
@@ -38,6 +40,8 @@ impl GpuInfo {
 pub struct GpuProcess {
     pub gpu_index: Option<u32>,
     pub pid: u32,
+    /// Prozesstyp laut nvidia-smi: `C` (Compute), `G` (Grafik), `C+G`
+    pub ptype: String,
     pub user: String,
     pub name: String,
     /// Vollständiger Pfad/Befehl laut nvidia-smi
@@ -77,6 +81,29 @@ impl CpuTicks {
     }
 }
 
+/// Summierte Sektorzähler der physischen Datenträger (`/proc/diskstats`, je 512 Byte)
+/// samt Zeitpunkt (`/proc/uptime`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DiskTicks {
+    pub read_sectors: u64,
+    pub write_sectors: u64,
+    /// Sekunden seit Systemstart
+    pub uptime: f64,
+}
+
+impl DiskTicks {
+    /// (Lesen, Schreiben) in Byte/s zwischen zwei Messungen.
+    pub fn rate_since(&self, prev: &DiskTicks) -> Option<(f64, f64)> {
+        let dt = self.uptime - prev.uptime;
+        if dt <= 0.0 {
+            return None;
+        }
+        let r = self.read_sectors.checked_sub(prev.read_sectors)?;
+        let w = self.write_sectors.checked_sub(prev.write_sectors)?;
+        Some((r as f64 * 512.0 / dt, w as f64 * 512.0 / dt))
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HostInfo {
     pub cpu_ticks: Option<CpuTicks>,
@@ -84,6 +111,10 @@ pub struct HostInfo {
     pub mem_total_kib: Option<u64>,
     /// RAM verfügbar in KiB
     pub mem_avail_kib: Option<u64>,
+    /// Swap gesamt / frei in KiB
+    pub swap_total_kib: Option<u64>,
+    pub swap_free_kib: Option<u64>,
+    pub disk: Option<DiskTicks>,
     /// Anzahl CPU-Kerne
     pub ncpu: Option<u32>,
 }
@@ -92,6 +123,13 @@ impl HostInfo {
     pub fn mem_frac(&self) -> Option<f32> {
         match (self.mem_total_kib, self.mem_avail_kib) {
             (Some(t), Some(a)) if t > 0 => Some(t.saturating_sub(a) as f32 / t as f32),
+            _ => None,
+        }
+    }
+
+    pub fn swap_frac(&self) -> Option<f32> {
+        match (self.swap_total_kib, self.swap_free_kib) {
+            (Some(t), Some(f)) if t > 0 => Some(t.saturating_sub(f) as f32 / t as f32),
             _ => None,
         }
     }

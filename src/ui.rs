@@ -12,7 +12,7 @@ use eframe::egui::{
 };
 
 use crate::desktop;
-use crate::model::{CpuTicks, GpuInfo, GpuProcess, Series, Snapshot};
+use crate::model::{CpuTicks, DiskTicks, GpuInfo, GpuProcess, Series, Snapshot};
 use crate::remote::{Msg, RemoteHandle};
 use crate::theme::{self, Pal, SEMIBOLD};
 use crate::winpos::{self, Saved};
@@ -24,6 +24,10 @@ const HINT_POWER: &str = "Aktuelle Leistungsaufnahme / Leistungslimit der Karte.
 const HINT_TEMP: &str = "GPU-Kerntemperatur.";
 const HINT_CPU: &str = "CPU-Auslastung des Hosts über alle Kerne (/proc/stat).";
 const HINT_RAM: &str = "Belegter Arbeitsspeicher des Hosts (MemTotal − MemAvailable).";
+const HINT_SWAP: &str = "Belegter Auslagerungsspeicher des Hosts (SwapTotal − SwapFree).";
+const HINT_IO: &str = "Datenträger-Durchsatz Lesen / Schreiben, summiert über die physischen \
+Datenträger (/proc/diskstats; ohne loop, md, dm). Verlauf: Lesen blau, Schreiben gelb, \
+automatisch skaliert.";
 
 /// Zeilenhöhe in der Prozesstabelle (zwei Zeilen je Prozess)
 const LINE_H: f32 = 17.0;
@@ -69,6 +73,13 @@ pub struct App {
     snap: Option<Snapshot>,
     last_update: Option<Instant>,
     prev_cpu: Option<CpuTicks>,
+    prev_disk: Option<DiskTicks>,
+    /// Lesen/Schreiben in Byte/s
+    disk_rate: Option<(f64, f64)>,
+    swap_hist: Series,
+    /// Durchsatz in MB/s
+    io_read_hist: Series,
+    io_write_hist: Series,
     cpu_pct: Option<f32>,
     cpu_hist: Series,
     ram_hist: Series,
@@ -103,6 +114,11 @@ impl App {
             snap: None,
             last_update: None,
             prev_cpu: None,
+            prev_disk: None,
+            disk_rate: None,
+            swap_hist: Series::new(history_len),
+            io_read_hist: Series::new(history_len),
+            io_write_hist: Series::new(history_len),
             cpu_pct: None,
             cpu_hist: Series::new(history_len),
             ram_hist: Series::new(history_len),
@@ -160,6 +176,7 @@ impl App {
                 Msg::Disconnected(e) => {
                     self.status = Status::Disconnected(e);
                     self.prev_cpu = None;
+                    self.prev_disk = None;
                 }
                 Msg::Snapshot(s) => {
                     self.status = Status::Connected;
@@ -181,6 +198,19 @@ impl App {
         }
         if let Some(f) = snap.host.mem_frac() {
             self.ram_hist.push(f * 100.0);
+        }
+        if let Some(f) = snap.host.swap_frac() {
+            self.swap_hist.push(f * 100.0);
+        }
+        if let Some(d) = snap.host.disk {
+            if let Some(prev) = &self.prev_disk {
+                self.disk_rate = d.rate_since(prev);
+                if let Some((r, w)) = self.disk_rate {
+                    self.io_read_hist.push((r / 1e6) as f32);
+                    self.io_write_hist.push((w / 1e6) as f32);
+                }
+            }
+            self.prev_disk = Some(d);
         }
         let n = self.history_len;
         for g in &snap.gpus {
@@ -330,14 +360,16 @@ impl App {
                     hint: HINT_UTIL,
                     value: g.util.map_or("–".into(), |u| format!("{u:.0} %")),
                     frac: g.util.map(|u| u / 100.0),
-                    series: h.map(|h| (&h.util, p.sky)),
+                    series: h.map(|h| (&h.util, p.sky)).into_iter().collect(),
+                    scale: 100.0,
                 },
                 Tile {
                     label: "VRAM",
                     hint: HINT_MEM,
                     value: gib_of(g.mem_used, g.mem_total),
                     frac: g.mem_frac(),
-                    series: h.map(|h| (&h.mem, p.violet)),
+                    series: h.map(|h| (&h.mem, p.violet)).into_iter().collect(),
+                    scale: 100.0,
                 },
                 Tile {
                     label: "Leistung",
@@ -353,14 +385,16 @@ impl App {
                         (Some(pw), Some(l)) if l > 0.0 => Some(pw / l),
                         _ => None,
                     },
-                    series: h.map(|h| (&h.power, p.amber)),
+                    series: h.map(|h| (&h.power, p.amber)).into_iter().collect(),
+                    scale: 100.0,
                 },
                 Tile {
                     label: "Temperatur",
                     hint: HINT_TEMP,
                     value: g.temp.map_or("–".into(), |t| format!("{t:.0} °C")),
                     frac: g.temp.map(|t| t / 100.0),
-                    series: h.map(|h| (&h.temp, p.rose)),
+                    series: h.map(|h| (&h.temp, p.rose)).into_iter().collect(),
+                    scale: 100.0,
                 },
             ];
             tile_grid(ui, p, &tiles, self.history_len);
@@ -385,20 +419,48 @@ impl App {
                 (Some(t), Some(a)) => Some(t.saturating_sub(a) as f32 / 1024.0),
                 _ => None,
             };
+            let swap_total = host.swap_total_kib.map(|k| k as f32 / 1024.0);
+            let swap_used = match (host.swap_total_kib, host.swap_free_kib) {
+                (Some(t), Some(f)) => Some(t.saturating_sub(f) as f32 / 1024.0),
+                _ => None,
+            };
             let tiles = [
                 Tile {
                     label: "CPU",
                     hint: HINT_CPU,
                     value: self.cpu_pct.map_or("–".into(), |c| format!("{c:.0} %")),
                     frac: self.cpu_pct.map(|c| c / 100.0),
-                    series: Some((&self.cpu_hist, p.emerald)),
+                    series: vec![(&self.cpu_hist, p.emerald)],
+                    scale: 100.0,
                 },
                 Tile {
                     label: "RAM",
                     hint: HINT_RAM,
                     value: gib_of(used, total),
                     frac: host.mem_frac(),
-                    series: Some((&self.ram_hist, p.violet)),
+                    series: vec![(&self.ram_hist, p.violet)],
+                    scale: 100.0,
+                },
+                Tile {
+                    label: "Swap",
+                    hint: HINT_SWAP,
+                    value: gib_of(swap_used, swap_total),
+                    frac: host.swap_frac(),
+                    series: vec![(&self.swap_hist, p.rose)],
+                    scale: 100.0,
+                },
+                Tile {
+                    label: "Disk-IO",
+                    hint: HINT_IO,
+                    value: self.disk_rate.map_or("–".into(), |(r, w)| rate_pair(r, w)),
+                    frac: None,
+                    series: vec![(&self.io_read_hist, p.sky), (&self.io_write_hist, p.amber)],
+                    scale: self
+                        .io_read_hist
+                        .values
+                        .iter()
+                        .chain(&self.io_write_hist.values)
+                        .fold(1.0, |m, v| m.max(*v)),
                 },
             ];
             tile_grid(ui, p, &tiles, self.history_len);
@@ -619,7 +681,10 @@ struct Tile<'a> {
     hint: &'static str,
     value: String,
     frac: Option<f32>,
-    series: Option<(&'a Series, Color32)>,
+    /// Verlaufslinien (gemeinsame Skala)
+    series: Vec<(&'a Series, Color32)>,
+    /// Wert, der der vollen Höhe des Verlaufs entspricht
+    scale: f32,
 }
 
 /// Abschnitt (rounded border zinc-200, bg zinc-50, p-3).
@@ -692,8 +757,12 @@ fn tile(ui: &mut egui::Ui, p: &Pal, t: &Tile<'_>, history_len: usize) {
         if let Some(f) = t.frac {
             bar(ui, p, f);
         }
-        if let Some((s, color)) = t.series {
-            sparkline(ui, p, s, color, history_len);
+        if !t.series.is_empty() {
+            let (rect, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::hover());
+            for (s, color) in &t.series {
+                paint_sparkline(ui, p, rect, s, *color, history_len, t.scale);
+            }
         }
     });
 }
@@ -716,12 +785,7 @@ fn paint_bar(ui: &egui::Ui, p: &Pal, rect: egui::Rect, frac: f32) {
     }
 }
 
-/// Verlaufslinie (36 px hoch, Grundlinie zinc-200), Werte 0–100.
-fn sparkline(ui: &mut egui::Ui, p: &Pal, s: &Series, color: Color32, history_len: usize) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::hover());
-    paint_sparkline(ui, p, rect, s, color, history_len);
-}
-
+/// Verlaufslinie (Grundlinie zinc-200), Werte 0–`scale`.
 fn paint_sparkline(
     ui: &egui::Ui,
     p: &Pal,
@@ -729,6 +793,7 @@ fn paint_sparkline(
     s: &Series,
     color: Color32,
     history_len: usize,
+    scale: f32,
 ) {
     let painter = ui.painter_at(rect);
     painter.hline(
@@ -747,7 +812,8 @@ fn paint_sparkline(
         .iter()
         .enumerate()
         .map(|(i, v)| {
-            let y = rect.bottom() - 1.0 - v.clamp(0.0, 100.0) / 100.0 * (rect.height() - 2.0);
+            let f = (v / scale.max(f32::EPSILON)).clamp(0.0, 1.0);
+            let y = rect.bottom() - 1.0 - f * (rect.height() - 2.0);
             egui::pos2(x0 + step * i as f32, y)
         })
         .collect();
@@ -812,7 +878,7 @@ fn util_cell(
     );
     paint_bar(ui, p, bar, sm / 100.0);
     if let Some(h) = hist {
-        paint_sparkline(ui, p, line2, h, p.sky, history_len);
+        paint_sparkline(ui, p, line2, h, p.sky, history_len, 100.0);
     }
 }
 
@@ -845,8 +911,15 @@ fn proc_tooltip(proc: &GpuProcess) -> String {
     if cmd.chars().count() > 600 {
         cmd = cmd.chars().take(600).chain(['…']).collect();
     }
+    let ptype = match proc.ptype.as_str() {
+        "C" => "Compute",
+        "G" => "Grafik",
+        "C+G" => "Compute + Grafik",
+        "" => "–",
+        other => other,
+    };
     let mut out = format!(
-        "Rechenzeit {} · Speicherbandbreite {}\nPID {} · Nutzer {} · CPU {} · Laufzeit {}\n\n{cmd}",
+        "Typ {ptype} · Rechenzeit {} · Speicherbandbreite {}\nPID {} · Nutzer {} · CPU {} · Laufzeit {}\n\n{cmd}",
         percent(proc.sm_pct),
         percent(proc.mem_bw_pct),
         proc.pid,
@@ -916,6 +989,29 @@ fn gib(mib: Option<f32>) -> String {
 fn gib_of(used: Option<f32>, total: Option<f32>) -> String {
     let used = used.map_or("–".into(), |m| format!("{:.1}", m / 1024.0));
     format!("{used} / {}", gib(total))
+}
+
+/// Lese-/Schreibrate mit gemeinsamer Einheit: `120 / 4.5 MB/s`
+fn rate_pair(read: f64, write: f64) -> String {
+    let max = read.max(write);
+    let (div, unit) = if max >= 1e9 {
+        (1e9, "GB/s")
+    } else if max >= 1e6 {
+        (1e6, "MB/s")
+    } else if max >= 1e3 {
+        (1e3, "kB/s")
+    } else {
+        (1.0, "B/s")
+    };
+    let f = |v: f64| {
+        let v = v / div;
+        if v >= 10.0 || v == 0.0 {
+            format!("{v:.0}")
+        } else {
+            format!("{v:.1}")
+        }
+    };
+    format!("{} / {} {unit}", f(read), f(write))
 }
 
 fn fmt_num(v: f32) -> String {

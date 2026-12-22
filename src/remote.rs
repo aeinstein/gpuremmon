@@ -61,7 +61,12 @@ while :; do
   [ -n "$P" ] && printf '%s\n' "$P"
   echo @@PS
   PIDS=$(printf '%s\n' "$P" | awk -F': *' '/Process ID/ && $2 ~ /^[0-9]+$/ {{print $2}}' | sort -u | paste -sd, -)
-  [ -n "$PIDS" ] && ps -o pid=,user:32=,pcpu=,etime=,comm= -p "$PIDS" 2>/dev/null
+  [ -n "$PIDS" ] && ps -o pid=,user:32=,etime=,comm= -p "$PIDS" 2>/dev/null
+  echo @@PSTAT
+  echo "t $(cut -d' ' -f1 /proc/uptime)"
+  for p in $(echo "$PIDS" | tr , ' '); do
+    sed 's/.*) //' /proc/$p/stat 2>/dev/null | awk -v p="$p" '{{print p, $12 + $13}}'
+  done
   echo @@PMON
   [ -n "$PIDS" ] && nvidia-smi pmon -c 1 -s u 2>/dev/null
   echo @@CMD
@@ -83,6 +88,8 @@ while :; do
   awk '$3 ~ /^(sd[a-z]+|nvme[0-9]+n[0-9]+|vd[a-z]+|xvd[a-z]+|hd[a-z]+|mmcblk[0-9]+)$/ {{r+=$6; w+=$10}} END {{printf "%.0f %.0f\n", r, w}}' /proc/diskstats
   echo @@UPTIME
   cut -d' ' -f1 /proc/uptime
+  echo @@CLK
+  getconf CLK_TCK 2>/dev/null
   echo @@END
   sleep {interval_secs}
 done
@@ -323,14 +330,19 @@ pub fn parse_pids(lines: &[&str], gpus: &[GpuInfo]) -> Vec<GpuProcess> {
     out
 }
 
-/// `pid user pcpu etime comm`
-pub fn parse_ps_line(line: &str) -> Option<(u32, String, Option<f32>, String)> {
+/// `pid user etime comm`
+pub fn parse_ps_line(line: &str) -> Option<(u32, String, String)> {
     let mut it = line.split_whitespace();
     let pid = it.next()?.parse().ok()?;
     let user = it.next()?.to_string();
-    let cpu = num(it.next()?);
     let etime = it.next()?.to_string();
-    Some((pid, user, cpu, etime))
+    Some((pid, user, etime))
+}
+
+/// `pid cpu_ticks` (utime + stime)
+fn parse_pstat_line(line: &str) -> Option<(u32, u64)> {
+    let mut it = line.split_whitespace();
+    Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
 }
 
 /// Spaltenpositionen von `sm` und `mem` aus der pmon-Kopfzeile (`# gpu pid type sm mem …`).
@@ -397,6 +409,7 @@ pub fn parse_snapshot(lines: &[String]) -> Snapshot {
     let mut gpu_errors: Vec<&str> = Vec::new();
     let mut proc_lines: Vec<&str> = Vec::new();
     let mut ps_lines: Vec<&str> = Vec::new();
+    let mut pstat_lines: Vec<&str> = Vec::new();
     let mut pmon_lines: Vec<&str> = Vec::new();
     let mut cmd_lines: Vec<&str> = Vec::new();
     let mut map_lines: Vec<&str> = Vec::new();
@@ -409,6 +422,7 @@ pub fn parse_snapshot(lines: &[String]) -> Snapshot {
                 "GPU" => "gpu",
                 "PROC" => "proc",
                 "PS" => "ps",
+                "PSTAT" => "pstat",
                 "PMON" => "pmon",
                 "CMD" => "cmd",
                 "MAPS" => "maps",
@@ -417,6 +431,7 @@ pub fn parse_snapshot(lines: &[String]) -> Snapshot {
                 "MEM" => "mem",
                 "IO" => "io",
                 "UPTIME" => "uptime",
+                "CLK" => "clk",
                 _ => "",
             };
             continue;
@@ -431,6 +446,10 @@ pub fn parse_snapshot(lines: &[String]) -> Snapshot {
             },
             "proc" => proc_lines.push(l),
             "ps" => ps_lines.push(l),
+            "pstat" => match l.strip_prefix("t ") {
+                Some(t) => host.proc_uptime = t.trim().parse().ok(),
+                None => pstat_lines.push(l),
+            },
             "pmon" => pmon_lines.push(l),
             "cmd" => cmd_lines.push(l),
             "maps" => map_lines.push(l),
@@ -457,6 +476,7 @@ pub fn parse_snapshot(lines: &[String]) -> Snapshot {
                 }
             }
             "uptime" => uptime = l.parse::<f64>().ok(),
+            "clk" => host.clk_tck = l.parse().ok().filter(|&t| t > 0),
             _ => {}
         }
     }
@@ -468,11 +488,15 @@ pub fn parse_snapshot(lines: &[String]) -> Snapshot {
 
     snap.procs = parse_pids(&proc_lines, &snap.gpus);
     // Ein Prozess kann auf mehreren GPUs laufen, daher immer alle Einträge füllen.
-    for (pid, user, cpu, etime) in ps_lines.into_iter().filter_map(parse_ps_line) {
+    for (pid, user, etime) in ps_lines.into_iter().filter_map(parse_ps_line) {
         for p in snap.procs.iter_mut().filter(|p| p.pid == pid) {
             p.user = user.clone();
-            p.cpu_pct = cpu;
             p.etime = etime.clone();
+        }
+    }
+    for (pid, ticks) in pstat_lines.into_iter().filter_map(parse_pstat_line) {
+        for p in snap.procs.iter_mut().filter(|p| p.pid == pid) {
+            p.cpu_ticks = Some(ticks);
         }
     }
     let mut pmon_cols = None;
@@ -551,8 +575,12 @@ GPU 00000000:02:00.0
             Name                          : /opt/foo/bar
             Used GPU Memory               : N/A
 @@PS
- 1234 alice    312  1-02:03:04 python3
- 4321 ollama    5.0       12:34 ollama
+ 1234 alice    1-02:03:04 python3
+ 4321 ollama         12:34 ollama
+@@PSTAT
+t 12344.50
+1234 98765
+4321 12
 @@PMON
 # gpu         pid   type     sm    mem    enc    dec    command
 # Idx           #    C/G      %      %      %      %    name
@@ -576,6 +604,8 @@ SwapFree:        6291456 kB
 2000 1000
 @@UPTIME
 12345.67
+@@CLK
+100
 ";
 
     #[test]
@@ -594,7 +624,12 @@ SwapFree:        6291456 kB
         assert_eq!(s.procs[0].pid, 1234);
         assert_eq!(s.procs[0].user, "alice");
         assert_eq!(s.procs[0].name, "python3");
-        assert_eq!(s.procs[0].cpu_pct, Some(312.0));
+        assert_eq!(s.procs[0].cpu_ticks, Some(98765));
+        assert_eq!(s.procs[0].cpu_pct, None);
+        assert_eq!(s.procs[1].cpu_ticks, Some(12));
+        assert_eq!(s.procs[2].cpu_ticks, None);
+        assert_eq!(s.host.clk_tck, Some(100));
+        assert_eq!(s.host.proc_uptime, Some(12344.5));
         assert_eq!(s.procs[0].etime, "1-02:03:04");
         assert_eq!(s.procs[0].gpu_index, Some(0));
         assert_eq!(s.procs[0].sm_pct, Some(52.0));

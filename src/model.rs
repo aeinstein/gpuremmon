@@ -47,7 +47,10 @@ pub struct GpuProcess {
     /// Vollständiger Pfad/Befehl laut nvidia-smi
     pub path: String,
     pub mem_mib: Option<f32>,
+    /// Aktuelle CPU-Last in % (ein Kern = 100), aus dem Zuwachs von `cpu_ticks`
     pub cpu_pct: Option<f32>,
+    /// Verbrauchte CPU-Zeit (utime + stime aus `/proc/<pid>/stat`) in Clock-Ticks
+    pub cpu_ticks: Option<u64>,
     pub etime: String,
     /// Rechenzeit dieses Prozesses in % (nvidia-smi pmon, sm)
     pub sm_pct: Option<f32>,
@@ -117,6 +120,10 @@ pub struct HostInfo {
     pub disk: Option<DiskTicks>,
     /// Anzahl CPU-Kerne
     pub ncpu: Option<u32>,
+    /// Zeitpunkt der Prozess-CPU-Messung, Sekunden seit Systemstart (`/proc/uptime`)
+    pub proc_uptime: Option<f64>,
+    /// Clock-Ticks pro Sekunde (`getconf CLK_TCK`)
+    pub clk_tck: Option<u32>,
 }
 
 impl HostInfo {

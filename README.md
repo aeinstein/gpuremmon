@@ -64,8 +64,9 @@ Plattformen:
 
 Es wird eine einzige SSH-Verbindung gehalten; per `sh -s` läuft auf dem Host eine
 Schleife, die regelmäßig `nvidia-smi --query-gpu`, `nvidia-smi -q -d PIDS`,
-`nvidia-smi pmon`, `ps`, `/proc/<pid>/cmdline`, `/proc/<pid>/maps`, `/proc/stat`,
-`/proc/meminfo`, `/proc/diskstats` und `/proc/uptime` ausgibt. Bricht die Verbindung ab, wird mit Backoff (2 s … 30 s) neu verbunden.
+`nvidia-smi pmon`, `ps`, `/proc/<pid>/stat`, `/proc/<pid>/cmdline`, `/proc/<pid>/maps`, `/proc/stat`,
+`/proc/meminfo`, `/proc/diskstats` und `/proc/uptime` ausgibt. Die CPU-Last der Prozesse ist die aktuelle Last
+seit der letzten Abfrage (Zuwachs von utime + stime), nicht der Mittelwert über die Laufzeit. Bricht die Verbindung ab, wird mit Backoff (2 s … 30 s) neu verbunden.
 
 ## Build
 

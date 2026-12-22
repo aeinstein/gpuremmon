@@ -2,7 +2,7 @@
 //! (Auslastung, VRAM, Leistung, Temperatur – je Wert, Balken, Verlaufslinie),
 //! Host-Kacheln und Prozesstabelle.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
@@ -74,6 +74,9 @@ pub struct App {
     last_update: Option<Instant>,
     prev_cpu: Option<CpuTicks>,
     prev_disk: Option<DiskTicks>,
+    /// CPU-Ticks je PID und Zeitpunkt der letzten Prozessmessung
+    prev_proc_ticks: HashMap<u32, u64>,
+    prev_proc_uptime: Option<f64>,
     /// Lesen/Schreiben in Byte/s
     disk_rate: Option<(f64, f64)>,
     swap_hist: Series,
@@ -115,6 +118,8 @@ impl App {
             last_update: None,
             prev_cpu: None,
             prev_disk: None,
+            prev_proc_ticks: HashMap::new(),
+            prev_proc_uptime: None,
             disk_rate: None,
             swap_hist: Series::new(history_len),
             io_read_hist: Series::new(history_len),
@@ -177,6 +182,8 @@ impl App {
                     self.status = Status::Disconnected(e);
                     self.prev_cpu = None;
                     self.prev_disk = None;
+                    self.prev_proc_ticks.clear();
+                    self.prev_proc_uptime = None;
                 }
                 Msg::Snapshot(s) => {
                     self.status = Status::Connected;
@@ -186,7 +193,8 @@ impl App {
         }
     }
 
-    fn ingest(&mut self, snap: Snapshot) {
+    fn ingest(&mut self, mut snap: Snapshot) {
+        self.proc_cpu(&mut snap);
         if let Some(t) = snap.host.cpu_ticks {
             if let Some(prev) = &self.prev_cpu {
                 self.cpu_pct = t.usage_since(prev);
@@ -244,6 +252,32 @@ impl App {
         }
         self.snap = Some(snap);
         self.last_update = Some(Instant::now());
+    }
+
+    /// Aktuelle CPU-Last je Prozess aus dem Zuwachs der CPU-Zeit seit der letzten Messung
+    /// (`ps pcpu` wäre nur der Mittelwert über die gesamte Laufzeit).
+    fn proc_cpu(&mut self, snap: &mut Snapshot) {
+        let now = snap.host.proc_uptime;
+        let dt = match (now, self.prev_proc_uptime) {
+            (Some(n), Some(p)) if n > p => Some(n - p),
+            _ => None,
+        };
+        let tck = f64::from(snap.host.clk_tck.unwrap_or(100));
+        for p in &mut snap.procs {
+            if let (Some(t), Some(dt), Some(prev)) =
+                (p.cpu_ticks, dt, self.prev_proc_ticks.get(&p.pid))
+            {
+                p.cpu_pct = t
+                    .checked_sub(*prev)
+                    .map(|d| (d as f64 / tck / dt * 100.0) as f32);
+            }
+        }
+        self.prev_proc_ticks = snap
+            .procs
+            .iter()
+            .filter_map(|p| Some((p.pid, p.cpu_ticks?)))
+            .collect();
+        self.prev_proc_uptime = now;
     }
 
     // -----------------------------------------------------------------------
